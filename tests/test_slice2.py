@@ -373,6 +373,91 @@ class DeliverBatchesTests(unittest.TestCase):
         self.assertEqual(app.recent_titles_snapshot(), [])
 
 
+class CollectSourcesTests(unittest.TestCase):
+    def setUp(self):
+        self.original = {
+            "RSS_FEEDS": app.RSS_FEEDS,
+            "fetch_feed_news": app.fetch_feed_news,
+            "fetch_kev_articles": app.fetch_kev_articles,
+        }
+
+    def tearDown(self):
+        for name, value in self.original.items():
+            setattr(app, name, value)
+
+    def test_collects_rss_and_kev_and_counts_dropped(self):
+        app.RSS_FEEDS = ["https://a", "https://b"]
+
+        def fake_fetch(url):
+            if url == "https://b":
+                raise app.requests.RequestException("blocked")
+            return [make_item(1)], 10
+
+        app.fetch_feed_news = fake_fetch
+        app.fetch_kev_articles = lambda seen: [make_kev(1)]
+
+        rss, kev, dropped = app.collect_sources(app.SeenStore())
+
+        self.assertEqual([item["title"] for item in rss], ["News #1"])
+        self.assertEqual(dropped, 9)
+        self.assertEqual(len(kev), 1)
+
+    def test_unexpected_error_skips_feed(self):
+        app.RSS_FEEDS = ["https://a"]
+
+        def fake_fetch(url):
+            raise ValueError("boom")
+
+        app.fetch_feed_news = fake_fetch
+        app.fetch_kev_articles = lambda seen: []
+
+        rss, kev, dropped = app.collect_sources(app.SeenStore())
+
+        self.assertEqual(rss, [])
+        self.assertEqual(kev, [])
+        self.assertEqual(dropped, 0)
+
+
+class DedupeCycleTests(unittest.TestCase):
+    def setUp(self):
+        self._save = app.save_seen_urls
+        self._stories = app._recent_stories
+        app.save_seen_urls = lambda seen: None
+        app._recent_stories = []
+
+    def tearDown(self):
+        app.save_seen_urls = self._save
+        app._recent_stories = self._stories
+
+    def test_removes_seen_and_story_duplicates(self):
+        items = [
+            {"title": "Seen story", "link": "https://seen", "summary": ""},
+            {
+                "title": "Peninsula Energy Halts Trading After Cyber Incident",
+                "link": "https://a",
+                "summary": "",
+            },
+            {
+                "title": "Peninsula Energy Halts Trading After Cyber Incident",
+                "link": "https://b",
+                "summary": "",
+            },
+        ]
+        seen = app.SeenStore(["https://seen"])
+
+        fresh, dup_seen, dup_cycle, rss_new, story_dupes, story_max = (
+            app.dedupe_cycle(items, seen)
+        )
+
+        self.assertEqual(len(fresh), 1)
+        self.assertEqual(dup_seen, 1)
+        self.assertEqual(dup_cycle, 0)
+        self.assertEqual(rss_new, 2)
+        self.assertEqual(story_dupes, 1)
+        self.assertEqual(story_max, 1.0)
+        self.assertIn("https://b", seen)
+
+
 class PipelineTests(unittest.TestCase):
     def setUp(self):
         self.original = {

@@ -2009,18 +2009,12 @@ def deliver_batches(
     return sent_messages, delivered_items
 
 
-def process_all_feeds(
-    client: OpenAI,
-    token: str,
-    chat_id: str,
-    seen_urls: SeenStore,
-) -> None:
-    """Один проход: сбор → дедуп → анализ → доставка пачками.
+def collect_sources(seen_urls: SeenStore) -> tuple[list[dict], list[dict], int]:
+    """Читает RSS-ленты и CISA KEV.
 
-    Ссылки попадают в `seen_urls` только после успешной отправки
-    сообщения, в котором они были.
+    Возвращает (rss_items, kev_articles, window_dropped). Ошибка одной ленты
+    не прерывает сбор; KEV-записи уже отфильтрованы по seen_urls.
     """
-    # 1. Сбор RSS
     rss_items: list[dict] = []
     window_dropped = 0
 
@@ -2043,30 +2037,43 @@ def process_all_feeds(
         window_dropped += examined - len(news_items)
         rss_items.extend(news_items)
 
-    # 2. CISA KEV — отдельный поток, бюджет LLM не тратит.
     kev_articles = fetch_kev_articles(seen_urls)
     for article in kev_articles:
         log.info("[KEV] new: %s", article["title"])
 
-    # 2а. Перевод KEV — отдельный запрос; при ошибке остаются оригиналы.
-    if kev_articles:
-        translations = translate_kev_articles(kev_articles, client)
-        for article in kev_articles:
-            translation = translations.get(str(article.get("cve_id") or "").upper())
-            if translation:
-                article["title_ru"] = translation["title_ru"]
-                article["desc_ru"] = translation.get("desc_ru", "")
-        log.info(
-            "[KEV] translated %d of %d",
-            sum(1 for article in kev_articles if article.get("title_ru")),
-            len(kev_articles),
-        )
+    return rss_items, kev_articles, window_dropped
 
-    # 3. Дедупликация: уже отправленное + дубли внутри цикла.
+
+def apply_kev_translations(kev_articles: list[dict], client: OpenAI) -> None:
+    """Переводит названия/описания KEV; при ошибке остаются оригиналы."""
+    if not kev_articles:
+        return
+
+    translations = translate_kev_articles(kev_articles, client)
+    for article in kev_articles:
+        translation = translations.get(str(article.get("cve_id") or "").upper())
+        if translation:
+            article["title_ru"] = translation["title_ru"]
+            article["desc_ru"] = translation.get("desc_ru", "")
+
+    log.info(
+        "[KEV] translated %d of %d",
+        sum(1 for article in kev_articles if article.get("title_ru")),
+        len(kev_articles),
+    )
+
+
+def dedupe_cycle(
+    rss_items: list[dict],
+    seen_urls: SeenStore,
+) -> tuple[list[dict], int, int, int, int, float]:
+    """Убирает уже отправленное и story-дубли до анализа.
+
+    Возвращает (fresh, dup_seen, dup_cycle, rss_new, story_dupes, story_max).
+    """
     fresh, dup_seen, dup_cycle = dedupe_items(rss_items, seen_urls)
     rss_new = len(fresh)
 
-    # 3а. Дубли по заголовку/CVE — детерминированно, до обращения к LLM.
     fresh, story_duplicates, story_max = partition_story_duplicates(fresh)
     story_dupes = len(story_duplicates)
     if story_duplicates:
@@ -2078,33 +2085,60 @@ def process_all_feeds(
             plural(len(story_duplicates), "дубль", "дубля", "дублей"),
         )
 
-    # 3б. Сухая статистика по CVE и KEV.
-    cve_total, cve_dupes = cve_stats(fresh, kev_articles)
-    kev_covered = kev_covered_by_news(kev_articles, fresh)
+    return fresh, dup_seen, dup_cycle, rss_new, story_dupes, story_max
 
-    # 4. Анализ самых свежих.
+
+def analyze_cycle(
+    fresh: list[dict],
+    client: OpenAI,
+    seen_urls: SeenStore,
+) -> tuple[list[dict], list[dict], int, int, int, int]:
+    """Анализирует новости и убирает дубли, найденные LLM/CVE.
+
+    Возвращает (analyzed, unanalyzed, cross_dupes, cve_skipped,
+    full_dupes, partial_dupes).
+    """
     known_cves = recent_cves_snapshot()
     analyzed, unanalyzed = analyze_candidates(fresh, client)
+
     cross_dupes = sum(1 for item in analyzed if item.get("cross_duplicate"))
     analyzed, cve_skipped = drop_cve_duplicates(analyzed, known_cves, seen_urls)
     analyzed, full_dupes = drop_full_duplicates(analyzed, seen_urls)
     partial_dupes = sum(1 for item in analyzed if item.get("overlap") == "partial")
 
-    # 5. Классификация: 5 — алерты, остальное — контекст.
+    return (
+        analyzed,
+        unanalyzed,
+        cross_dupes,
+        cve_skipped,
+        full_dupes,
+        partial_dupes,
+    )
+
+
+def build_messages(
+    analyzed: list[dict],
+    unanalyzed: list[dict],
+    kev_articles: list[dict],
+) -> tuple[list[tuple[str, list[dict]]], int, int, int]:
+    """Собирает сообщения: KEV, алерты и дайджест.
+
+    Возвращает (batches, всего алертов, алертов в сообщениях,
+    учтено новостей в дайджесте).
+    """
     alerts = [item for item in analyzed if item.get("criticality") == 5]
     digest = [item for item in analyzed if item.get("criticality") != 5] + unanalyzed
 
-    # 6. KEV-сообщения (первыми).
+    # KEV-сообщения идут первыми.
     kev_batches = build_batches(
         kev_articles, build_kev_line, _kev_header, DIGEST_SPLIT_LIMIT, "\n"
     )
 
-    # 7. Алерты — пачки не больше ALERTS_PER_MESSAGE и 4000 символов.
-    alerts_header = _alerts_header(len(alerts))
+    # Алерты — пачки не больше ALERTS_PER_MESSAGE и 4000 символов.
     alert_groups = split_items(
         alerts,
         render_alert,
-        alerts_header,
+        _alerts_header(len(alerts)),
         DIGEST_SPLIT_LIMIT,
         "\n\n",
         max_items=ALERTS_PER_MESSAGE,
@@ -2129,7 +2163,7 @@ def process_all_feeds(
         for group in alert_groups
     ]
 
-    # 8. Дайджест: score по убыванию, свежие первыми.
+    # Дайджест: score по убыванию, свежие первыми.
     digest.sort(
         key=lambda item: (item.get("criticality") or 0, item.get("published") or ""),
         reverse=True,
@@ -2139,17 +2173,64 @@ def process_all_feeds(
         digest, render_digest, _digest_header, DIGEST_SPLIT_LIMIT, "\n"
     )
 
-    # 9. Доставка: KEV → алерты → дайджест.
-    batches = kev_batches + alert_batches + digest_batches
+    digest_accounted = sum(
+        len(item["items"]) if item.get("zdi_group") else 1 for item in digest
+    )
+    return (
+        kev_batches + alert_batches + digest_batches,
+        len(alerts),
+        sum(len(group) for group in alert_groups),
+        digest_accounted,
+    )
+
+
+def process_all_feeds(
+    client: OpenAI,
+    token: str,
+    chat_id: str,
+    seen_urls: SeenStore,
+) -> None:
+    """Один проход: сбор → дедуп → анализ → доставка пачками.
+
+    Ссылки попадают в `seen_urls` только после успешной отправки
+    сообщения, в котором они были.
+    """
+    # 1. Сбор источников: RSS + CISA KEV.
+    rss_items, kev_articles, window_dropped = collect_sources(seen_urls)
+
+    # 2. Перевод KEV — отдельный запрос.
+    apply_kev_translations(kev_articles, client)
+
+    # 3. Дедупликация: уже отправленное + story-дубли.
+    fresh, dup_seen, dup_cycle, rss_new, story_dupes, story_max = dedupe_cycle(
+        rss_items, seen_urls
+    )
+
+    # 3б. Сухая статистика по CVE и KEV.
+    cve_total, cve_dupes = cve_stats(fresh, kev_articles)
+    kev_covered = kev_covered_by_news(kev_articles, fresh)
+
+    # 4. Анализ и пост-дедуп.
+    (
+        analyzed,
+        unanalyzed,
+        cross_dupes,
+        cve_skipped,
+        full_dupes,
+        partial_dupes,
+    ) = analyze_cycle(fresh, client, seen_urls)
+
+    # 5. Сборка сообщений: KEV, алерты, дайджест.
+    batches, alerts_total, alerts_in_messages, digest_accounted = build_messages(
+        analyzed, unanalyzed, kev_articles
+    )
+
+    # 6. Доставка.
     sent_messages, delivered_items = deliver_batches(
         batches, token, chat_id, seen_urls
     )
 
-    # 10. Accounting: ничего не потеряли.
-    alerts_in_messages = sum(len(group) for group in alert_groups)
-    digest_accounted = sum(
-        len(item["items"]) if item.get("zdi_group") else 1 for item in digest
-    )
+    # 7. Accounting: ничего не потеряли.
     accounted = alerts_in_messages + digest_accounted + len(kev_articles)
     expected = len(analyzed) + len(unanalyzed) + len(kev_articles)
 
@@ -2179,7 +2260,7 @@ def process_all_feeds(
         full_dupes,
         partial_dupes,
         cross_dupes,
-        len(alerts),
+        alerts_total,
         digest_accounted,
         sent_messages,
         delivered_items,
