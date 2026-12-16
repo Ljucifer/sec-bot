@@ -457,6 +457,66 @@ class CollectSourcesTests(unittest.TestCase):
         self.assertEqual(dropped, 0)
 
 
+class KevSuppressionTests(unittest.TestCase):
+    def setUp(self):
+        self._save = app.save_seen_urls
+        app.save_seen_urls = lambda seen: None
+
+    def tearDown(self):
+        app.save_seen_urls = self._save
+
+    def test_suppresses_covered_and_marks_seen(self):
+        kev = [make_kev(1111)]
+        news = [
+            {
+                "title": "Flaw exploited",
+                "summary": "tracked as CVE-2026-1111",
+                "link": "https://e.com/1",
+            }
+        ]
+        seen = app.SeenStore()
+
+        remaining, count = app.suppress_covered_kev(kev, news, seen)
+
+        self.assertEqual(remaining, [])
+        self.assertEqual(count, 1)
+        self.assertIn(kev[0]["key"], seen)
+
+    def test_keeps_uncovered(self):
+        kev = [make_kev(1111)]
+        news = [
+            {
+                "title": "Other news",
+                "summary": "CVE-2026-9999",
+                "link": "https://e.com/1",
+            }
+        ]
+        seen = app.SeenStore()
+
+        remaining, count = app.suppress_covered_kev(kev, news, seen)
+
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(count, 0)
+        self.assertEqual(len(seen), 0)
+
+    def test_cve_from_analysis_also_counts(self):
+        kev = [make_kev(1111)]
+        news = [
+            {
+                "title": "Other news",
+                "summary": "",
+                "analysis": "affected by CVE-2026-1111",
+                "link": "https://e.com/1",
+            }
+        ]
+        seen = app.SeenStore()
+
+        remaining, count = app.suppress_covered_kev(kev, news, seen)
+
+        self.assertEqual(remaining, [])
+        self.assertEqual(count, 1)
+
+
 class DedupeCycleTests(unittest.TestCase):
     def setUp(self):
         self._save = app.save_seen_urls

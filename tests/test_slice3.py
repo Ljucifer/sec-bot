@@ -160,6 +160,29 @@ class PartitionStoryTests(unittest.TestCase):
 
         self.assertEqual(len(app._recent_stories), 1)
 
+    def test_keeps_most_informative_in_group(self):
+        items = [
+            {
+                "title": "Peninsula Energy Halts Trading After Cyber Incident",
+                "link": "https://short",
+                "summary": "short",
+                "published": "2026-01-01T00:00:00+00:00",
+            },
+            {
+                "title": "Peninsula Energy Halts Trading After Cyber Incident",
+                "link": "https://long",
+                "summary": "much longer summary with details",
+                "published": "2026-01-01T01:00:00+00:00",
+            },
+        ]
+
+        unique, duplicates, _score = app.partition_story_duplicates(items)
+
+        self.assertEqual(len(unique), 1)
+        self.assertEqual(unique[0]["link"], "https://long")
+        self.assertEqual(len(duplicates), 1)
+        self.assertEqual(duplicates[0]["link"], "https://short")
+
 
 class CveExtractionTests(unittest.TestCase):
     def test_extracts_from_title_summary_and_link(self):

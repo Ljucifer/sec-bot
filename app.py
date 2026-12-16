@@ -865,30 +865,88 @@ def remember_story(item: dict) -> None:
     _recent_stories.append(_story_entry(item))
 
 
-def kev_covered_by_news(kev_articles: list[dict], news_items: list[dict]) -> int:
-    """Сухой детект: сколько KEV-записей уже освещены новостью (по CVE)."""
+def _kev_covered_pairs(
+    kev_articles: list[dict],
+    news_items: list[dict],
+) -> list[tuple[dict, dict]]:
+    """Пары (KEV-запись, новость), описывающие один и тот же CVE."""
     if not kev_articles or not news_items:
-        return 0
+        return []
 
     news_by_cve: dict[str, dict] = {}
     for item in news_items:
-        for cve in item_cves(item):
+        cves = item_cves(item) | extract_cves(str(item.get("analysis") or ""))
+        for cve in cves:
             news_by_cve.setdefault(cve, item)
 
-    covered = 0
+    pairs: list[tuple[dict, dict]] = []
     for article in kev_articles:
         cve = str(article.get("cve_id") or "").upper()
         news = news_by_cve.get(cve)
-        if news is None:
-            continue
-        covered += 1
+        if news is not None:
+            pairs.append((article, news))
+    return pairs
+
+
+def kev_covered_by_news(kev_articles: list[dict], news_items: list[dict]) -> int:
+    """Сухой детект: сколько KEV-записей уже освещены новостью (по CVE)."""
+    pairs = _kev_covered_pairs(kev_articles, news_items)
+    for article, news in pairs:
         log.info(
             "[dedup] KEV covered by news: %s ≈ %s",
-            cve,
+            str(article.get("cve_id") or "").upper(),
+            news.get("title"),
+        )
+    return len(pairs)
+
+
+def suppress_covered_kev(
+    kev_articles: list[dict],
+    news_items: list[dict],
+    seen_urls: SeenStore,
+) -> tuple[list[dict], int]:
+    """Убирает KEV-записи, уже освещённые новостью; новость остаётся.
+
+    KEV-ссылка помечается в seen_urls, чтобы запись не вернулась
+    в следующем цикле. Возвращает (оставшиеся KEV, сколько подавлено).
+    """
+    pairs = _kev_covered_pairs(kev_articles, news_items)
+    if not pairs:
+        return kev_articles, 0
+
+    for article, news in pairs:
+        log.info(
+            "[dedup] KEV covered by news: %s ≈ %s",
+            str(article.get("cve_id") or "").upper(),
             news.get("title"),
         )
 
-    return covered
+    suppressed_ids = {id(article) for article, _ in pairs}
+    remaining = [article for article in kev_articles if id(article) not in suppressed_ids]
+    seen_urls.update(
+        str(article.get("key") or "")
+        for article, _ in pairs
+        if article.get("key")
+    )
+    save_seen_urls(seen_urls)
+    log.info(
+        "[dedup] suppressed %d %s (KEV covered by news)",
+        len(pairs),
+        plural(len(pairs), "запись", "записи", "записей"),
+    )
+    return remaining, len(pairs)
+
+
+def _pick_story_duplicate(group: list[dict]) -> dict:
+    """Из story-группы оставляет самую информативную новость (до анализа)."""
+    return max(
+        group,
+        key=lambda item: (
+            len(item_cves(item)),
+            len(str(item.get("summary") or "")),
+            str(item.get("published") or ""),
+        ),
+    )
 
 
 def partition_story_duplicates(
@@ -898,42 +956,71 @@ def partition_story_duplicates(
     """Делит новости на уникальные и дубли по CVE/заголовку.
 
     Дубли определяются детерминированно (совпадение CVE или Jaccard
-    >= STORY_SIMILARITY) ещё до обращения к LLM. При persist=True уникальные
-    сразу попадают в глобальную память; в рабочем цикле persist=False —
-    истории добавляются только после успешной доставки, иначе новость
-    из упавшего цикла на следующем проходе сочли бы дублем самой себя.
+    >= STORY_SIMILARITY) ещё до обращения к LLM. Из группы дублей остаётся
+    самая информативная новость (больше CVE, длиннее summary). При
+    persist=True итоговые уникальные сразу попадают в глобальную память;
+    в рабочем цикле persist=False — истории добавляются только после
+    успешной доставки, иначе новость из упавшего цикла на следующем
+    проходе сочли бы дублем самой себя.
     """
-    unique: list[dict] = []
-    duplicates: list[dict] = []
-    max_score = 0.0
     candidates = list(_recent_stories)
+    owner: dict[int, dict] = {}
+    components: dict[int, list[dict]] = {}
+    uniques: list[dict] = []
+    cross_duplicates: list[dict] = []
+    max_score = 0.0
 
     for item in items:
         story, score = best_story_match(item, candidates)
         max_score = max(max_score, score)
 
         if story is not None and score >= STORY_SIMILARITY:
-            duplicates.append(item)
+            rep_item = owner.get(id(story))
+            if rep_item is not None:
+                # Дубль внутри цикла: копим группу вокруг представителя.
+                components.setdefault(id(rep_item), [rep_item]).append(item)
+                # Добавляем и сам дубль в кандидаты, чтобы цепочки
+                # (A ≈ B ≈ C) попадали в ту же группу.
+                entry = _story_entry(item)
+                candidates.append(entry)
+                owner[id(entry)] = rep_item
+            else:
+                cross_duplicates.append(item)
             log.info(
                 "[dedup] story: %s ≈ %s",
                 item.get("title"),
                 story["title"],
             )
-        else:
-            if story is not None and score >= STORY_NEAR_MISS:
-                log.info(
-                    "[dedup] near miss (%.2f): %s ≈ %s",
-                    score,
-                    item.get("title"),
-                    story["title"],
-                )
-            unique.append(item)
-            entry = _story_entry(item)
-            candidates.append(entry)
-            if persist:
-                _recent_stories.append(entry)
+            continue
 
-    return unique, duplicates, max_score
+        if story is not None and score >= STORY_NEAR_MISS:
+            log.info(
+                "[dedup] near miss (%.2f): %s ≈ %s",
+                score,
+                item.get("title"),
+                story["title"],
+            )
+
+        entry = _story_entry(item)
+        candidates.append(entry)
+        owner[id(entry)] = item
+        uniques.append(item)
+
+    dropped = list(cross_duplicates)
+    keep_by_rep: dict[int, dict] = {}
+    for rep_id, group in components.items():
+        keep = _pick_story_duplicate(group)
+        keep_by_rep[rep_id] = keep
+        for member in group:
+            if member is not keep:
+                dropped.append(member)
+
+    final_unique = [keep_by_rep.get(id(item), item) for item in uniques]
+    if persist:
+        for item in final_unique:
+            _recent_stories.append(_story_entry(item))
+
+    return final_unique, dropped, max_score
 
 
 def story_dupes_stats(items: list[dict]) -> tuple[int, float]:
@@ -2217,6 +2304,7 @@ def process_all_feeds(
     """
     # 1. Сбор источников: RSS + CISA KEV.
     rss_items, kev_articles, window_dropped = collect_sources(seen_urls)
+    kev_fetched = len(kev_articles)
 
     # 2. Перевод KEV — отдельный запрос.
     apply_kev_translations(kev_articles, client)
@@ -2226,9 +2314,8 @@ def process_all_feeds(
         rss_items, seen_urls
     )
 
-    # 3б. Сухая статистика по CVE и KEV.
+    # 3б. Сухая статистика по CVE.
     cve_total, cve_dupes = cve_stats(fresh, kev_articles)
-    kev_covered = kev_covered_by_news(kev_articles, fresh)
 
     # 4. Анализ и пост-дедуп.
     (
@@ -2239,6 +2326,11 @@ def process_all_feeds(
         full_dupes,
         partial_dupes,
     ) = analyze_cycle(fresh, client, seen_urls)
+
+    # 4а. KEV, уже освещённый новостью, не отправляем отдельно.
+    kev_articles, kev_covered = suppress_covered_kev(
+        kev_articles, analyzed + unanalyzed, seen_urls
+    )
 
     # 5. Сборка сообщений: KEV, алерты, дайджест.
     batches, alerts_total, alerts_in_messages, digest_accounted = build_messages(
@@ -2263,8 +2355,8 @@ def process_all_feeds(
         "kev_covered=%d cve_skipped=%d full_dupes=%d partial_dupes=%d "
         "cross_dupes=%d alerts=%d digest=%d messages=%d "
         "delivered=%d seen=%d dry_run=%s",
-        len(rss_items) + len(kev_articles),
-        len(kev_articles),
+        len(rss_items) + kev_fetched,
+        kev_fetched,
         rss_new,
         window_dropped,
         dup_seen,
