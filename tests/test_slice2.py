@@ -252,10 +252,12 @@ class DeliverBatchesTests(unittest.TestCase):
             "DRY_RUN": app.DRY_RUN,
             "MESSAGE_PAUSE_SECONDS": app.MESSAGE_PAUSE_SECONDS,
             "_recent_titles": app._recent_titles,
+            "_recent_stories": app._recent_stories,
         }
         app.save_seen_urls = lambda seen: None
         app.MESSAGE_PAUSE_SECONDS = 0
         app._recent_titles = []
+        app._recent_stories = []
 
     def tearDown(self):
         for name, value in self.original.items():
@@ -309,6 +311,43 @@ class DeliverBatchesTests(unittest.TestCase):
         )
 
         self.assertEqual(app.recent_titles_snapshot(), ["Story one"])
+
+    def test_successful_delivery_remembers_story(self):
+        app.send_telegram_message = lambda *args: None
+
+        app.deliver_batches(
+            [
+                (
+                    "ok",
+                    [{"key": "k1", "title": "Some long story about a breach"}],
+                )
+            ],
+            "t",
+            "c",
+            set(),
+        )
+
+        self.assertEqual(len(app._recent_stories), 1)
+
+    def test_failed_delivery_does_not_remember_story(self):
+        def boom(*args):
+            raise RuntimeError("down")
+
+        app.send_telegram_message = boom
+
+        app.deliver_batches(
+            [
+                (
+                    "x",
+                    [{"key": "k1", "title": "Some long story about a breach"}],
+                )
+            ],
+            "t",
+            "c",
+            set(),
+        )
+
+        self.assertEqual(app._recent_stories, [])
 
     def test_sent_cves_remembered(self):
         app.send_telegram_message = lambda *args: None
@@ -456,6 +495,8 @@ class DedupeCycleTests(unittest.TestCase):
         self.assertEqual(story_dupes, 1)
         self.assertEqual(story_max, 1.0)
         self.assertIn("https://b", seen)
+        # Истории не запоминаются до успешной доставки.
+        self.assertEqual(app._recent_stories, [])
 
 
 class PipelineTests(unittest.TestCase):

@@ -802,14 +802,19 @@ def _story_similarity(words: set[str], other: set[str]) -> float:
     return len(words & other) / len(union) if union else 0.0
 
 
-def best_story_match(item: dict) -> tuple[dict | None, float]:
+def best_story_match(
+    item: dict,
+    stories: list[dict] | None = None,
+) -> tuple[dict | None, float]:
     """Лучшее совпадение среди недавних историй: (история, сходство 0..1).
 
-    Заголовки не сравниваем, если у пары разные CVE (это разные уязвимости)
-    или если хотя бы один заголовок — шаблонный advisory (ZDI).
+    `stories` позволяет сравнивать с локальным списком (включая новости
+    текущего цикла), не трогая глобальную память. Заголовки не сравниваются,
+    если у пары разные CVE или заголовок шаблонный advisory (ZDI).
     """
     now = time.time()
     _prune_stories(now)
+    candidates = _recent_stories if stories is None else stories
 
     cves = item_cves(item)
     words = _story_words(str(item.get("title") or ""))
@@ -818,7 +823,7 @@ def best_story_match(item: dict) -> tuple[dict | None, float]:
     best: dict | None = None
     best_score = 0.0
 
-    for story in _recent_stories:
+    for story in candidates:
         if cves and story["cves"] and (cves & story["cves"]):
             return story, 1.0
 
@@ -843,18 +848,21 @@ def find_story_duplicate(item: dict) -> dict | None:
     return story if score >= STORY_SIMILARITY else None
 
 
+def _story_entry(item: dict) -> dict:
+    """Представление новости в памяти историй."""
+    title = str(item.get("title") or "")
+    return {
+        "ts": time.time(),
+        "cves": item_cves(item),
+        "words": _story_words(title),
+        "title": title,
+        "advisory": _is_advisory_title(title),
+    }
+
+
 def remember_story(item: dict) -> None:
     """Запоминает историю для сравнения в следующих циклах."""
-    title = str(item.get("title") or "")
-    _recent_stories.append(
-        {
-            "ts": time.time(),
-            "cves": item_cves(item),
-            "words": _story_words(title),
-            "title": title,
-            "advisory": _is_advisory_title(title),
-        }
-    )
+    _recent_stories.append(_story_entry(item))
 
 
 def kev_covered_by_news(kev_articles: list[dict], news_items: list[dict]) -> int:
@@ -885,19 +893,23 @@ def kev_covered_by_news(kev_articles: list[dict], news_items: list[dict]) -> int
 
 def partition_story_duplicates(
     items: list[dict],
+    persist: bool = True,
 ) -> tuple[list[dict], list[dict], float]:
     """Делит новости на уникальные и дубли по CVE/заголовку.
 
     Дубли определяются детерминированно (совпадение CVE или Jaccard
-    >= STORY_SIMILARITY) ещё до обращения к LLM. Уникальные запоминаются
-    для следующих циклов, дубли — нет. Возвращает (уникальные, дубли, max).
+    >= STORY_SIMILARITY) ещё до обращения к LLM. При persist=True уникальные
+    сразу попадают в глобальную память; в рабочем цикле persist=False —
+    истории добавляются только после успешной доставки, иначе новость
+    из упавшего цикла на следующем проходе сочли бы дублем самой себя.
     """
     unique: list[dict] = []
     duplicates: list[dict] = []
     max_score = 0.0
+    candidates = list(_recent_stories)
 
     for item in items:
-        story, score = best_story_match(item)
+        story, score = best_story_match(item, candidates)
         max_score = max(max_score, score)
 
         if story is not None and score >= STORY_SIMILARITY:
@@ -916,7 +928,10 @@ def partition_story_duplicates(
                     story["title"],
                 )
             unique.append(item)
-            remember_story(item)
+            entry = _story_entry(item)
+            candidates.append(entry)
+            if persist:
+                _recent_stories.append(entry)
 
     return unique, duplicates, max_score
 
@@ -1999,6 +2014,9 @@ def deliver_batches(
             elif not item.get("is_kev"):
                 sent_titles.append(item)
         remember_titles(sent_titles)
+        for item in sent_titles:
+            if not item.get("is_kev"):
+                remember_story(item)
 
         sent_messages += 1
         delivered_items += sum(
@@ -2074,7 +2092,9 @@ def dedupe_cycle(
     fresh, dup_seen, dup_cycle = dedupe_items(rss_items, seen_urls)
     rss_new = len(fresh)
 
-    fresh, story_duplicates, story_max = partition_story_duplicates(fresh)
+    fresh, story_duplicates, story_max = partition_story_duplicates(
+        fresh, persist=False
+    )
     story_dupes = len(story_duplicates)
     if story_duplicates:
         seen_urls.update(item["key"] for item in story_duplicates)
