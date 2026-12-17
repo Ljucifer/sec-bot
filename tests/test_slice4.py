@@ -1,6 +1,7 @@
 """Тесты батч-анализа: парсер JSON, фолбэк и группировка дублей."""
 
 import json
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -294,6 +295,42 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
 
         self.assertTrue(analyzed[0]["cross_duplicate"])
 
+    def test_cross_duplicate_rejected_for_different_cve(self):
+        original_titles = app._recent_titles
+        app._recent_titles = [
+            {
+                "ts": time.time(),
+                "title": "Old SAP NetWeaver flaw CVE-2026-1111",
+                "cves": {"CVE-2026-1111"},
+            }
+        ]
+        item = make_item(0)
+        item["title"] = "Hackers exploit FortiWeb flaw CVE-2026-2222"
+
+        def fake_batch(client, chunk, recent=None):
+            return [
+                {
+                    "criticality": 4,
+                    "title_ru": "RU",
+                    "summary_ru": "s",
+                    "details_ru": "d",
+                    "duplicate_of": None,
+                    "overlap": "full",
+                    "cross": True,
+                }
+            ]
+
+        original = app.analyze_batch
+        app.analyze_batch = fake_batch
+        try:
+            analyzed, _ = app.analyze_candidates([item], object())
+        finally:
+            app.analyze_batch = original
+            app._recent_titles = original_titles
+
+        self.assertFalse(analyzed[0]["cross_duplicate"])
+        self.assertEqual(analyzed[0]["overlap"], "none")
+
     def test_auth_error_propagates(self):
         original = app.analyze_batch
         # У настоящего openai.AuthenticationError обязательны response и body,
@@ -501,6 +538,32 @@ class RecentTitlesTests(unittest.TestCase):
             return_value=1000.0 + app.RECENT_TITLES_TTL + 1,
         ):
             self.assertEqual(app.recent_titles_snapshot(), [])
+
+
+class CrossCveGuardTests(unittest.TestCase):
+    def test_conflicting_cves(self):
+        self.assertTrue(
+            app._cross_cves_conflict(
+                {"title": "FortiWeb flaw CVE-2026-2222", "summary": "", "link": ""},
+                {"title": "SAP flaw", "cves": {"CVE-2026-1111"}},
+            )
+        )
+
+    def test_same_cve_no_conflict(self):
+        self.assertFalse(
+            app._cross_cves_conflict(
+                {"title": "Flaw CVE-2026-1111", "summary": "", "link": ""},
+                {"title": "Old", "cves": {"CVE-2026-1111"}},
+            )
+        )
+
+    def test_missing_cves_no_conflict(self):
+        self.assertFalse(
+            app._cross_cves_conflict(
+                {"title": "No identifiers", "summary": "", "link": ""},
+                {"title": "Old", "cves": {"CVE-2026-1111"}},
+            )
+        )
 
 
 if __name__ == "__main__":

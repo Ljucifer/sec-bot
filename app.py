@@ -79,6 +79,8 @@ BATCH_ANALYSIS_PROMPT = (
     "(блок «Ранее отправлено»), иначе false; "
     "Сравнивай смысл: перефразированный заголовок об одном событии — это повтор; "
     "совпадение только вендора или общей темы (патчи, утечка) — не повтор. "
+    "Разные продукты или вендоры — разные события, даже если формулировка "
+    "«critical flaw exploited» совпадает. "
     "overlap — степень совпадения: full (то же событие в том же объёме), "
     "partial (пересечение: раундап или другая грань события), none. "
     "Ответ строго JSON: {\"items\": [...]}, без текста вокруг. "
@@ -792,6 +794,30 @@ def _best_recent_match(title: str, recent: list[str]) -> str:
             best = old
             best_score = score
     return best or "—"
+
+
+def _best_recent_entry(title: str) -> dict | None:
+    """Ближайшая ранее отправленная новость (с CVE) по словам."""
+    now = time.time()
+    _prune_recent_titles(now)
+    words = _story_words(title)
+    best: dict | None = None
+    best_score = 0.0
+    for entry in _recent_titles:
+        score = _story_similarity(words, _story_words(entry["title"]))
+        if score > best_score:
+            best = entry
+            best_score = score
+    return best
+
+
+def _cross_cves_conflict(item: dict, recent: dict | None, analysis: str = "") -> bool:
+    """True, если у новости и старого совпадения есть CVE и они не пересекаются."""
+    if recent is None:
+        return False
+    item_cves_set = item_cves(item) | extract_cves(analysis)
+    recent_cves = recent.get("cves") or set()
+    return bool(item_cves_set and recent_cves and not (item_cves_set & recent_cves))
 
 
 def _story_similarity(words: set[str], other: set[str]) -> float:
@@ -1661,12 +1687,24 @@ def analyze_candidates(
             if duplicate_of is not None and 0 <= duplicate_of < len(chunk):
                 duplicate_key = chunk[duplicate_of].get("key")
             if cross:
-                log.info(
-                    "[dedup] LLM cross %s: %s ≈ %s",
-                    overlap,
-                    item.get("title"),
-                    _best_recent_match(str(item.get("title") or ""), recent),
-                )
+                recent_entry = _best_recent_entry(str(item.get("title") or ""))
+                if _cross_cves_conflict(item, recent_entry, str(analysis)):
+                    log.info(
+                        "[dedup] cross rejected (different CVE): %s ≈ %s",
+                        item.get("title"),
+                        (recent_entry or {}).get("title"),
+                    )
+                    cross = False
+                    overlap = "none"
+                    duplicate_of = None
+                    duplicate_key = None
+                else:
+                    log.info(
+                        "[dedup] LLM cross %s: %s ≈ %s",
+                        overlap,
+                        item.get("title"),
+                        _best_recent_match(str(item.get("title") or ""), recent),
+                    )
             elif duplicate_of is not None and 0 <= duplicate_of < offset:
                 log.info(
                     "[dedup] LLM %s: #%d ≈ #%d: %s ≈ %s",
