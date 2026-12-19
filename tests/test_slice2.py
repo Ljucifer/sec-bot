@@ -130,7 +130,7 @@ class AnalyzeCandidatesTests(unittest.TestCase):
         app.analyze_news = fake_analyze
         app.analyze_batch = lambda client, items, recent=None: None
         try:
-            analyzed, rest = app.analyze_candidates(items, object())
+            analyzed, rest, _ = app.analyze_candidates(items, object())
         finally:
             app.analyze_news = original
             app.analyze_batch = original_batch
@@ -702,7 +702,27 @@ class RunCyclesTests(unittest.TestCase):
         app.run_cycles(object(), self._config(), app.SeenStore(), max_cycles=2)
 
         self.assertEqual(calls, ["notify"])
-        self.assertEqual(sleeps, [app.FAILURE_RETRY_SECONDS] * 2)
+        self.assertEqual(
+            sleeps, [app.FAILURE_RETRY_SECONDS, app.FAILURE_RETRY_SECONDS * 2]
+        )
+
+    def test_exponential_backoff_on_six_failures(self):
+        sleeps: list[int] = []
+
+        def boom(*args):
+            raise RuntimeError("boom")
+
+        app.process_all_feeds = boom
+        app.touch_heartbeat = lambda: None
+        app.notify_admin = lambda *args: None
+        app.time.sleep = lambda seconds: sleeps.append(seconds)
+
+        app.run_cycles(object(), self._config(), app.SeenStore(), max_cycles=6)
+
+        self.assertEqual(
+            [seconds // 60 for seconds in sleeps],
+            [30, 60, 120, 240, 360, 360],
+        )
 
     def test_success_touches_heartbeat(self):
         calls: list[str] = []

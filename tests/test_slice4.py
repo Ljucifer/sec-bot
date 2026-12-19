@@ -1,6 +1,7 @@
 """Тесты батч-анализа: парсер JSON, фолбэк и группировка дублей."""
 
 import json
+import logging
 import time
 import unittest
 from types import SimpleNamespace
@@ -19,11 +20,16 @@ def make_item(index, published=None):
     }
 
 
-def make_client(content, calls):
+def make_client(content, calls, finish_reason="stop"):
     def create(**kwargs):
         calls.append(kwargs)
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=content),
+                    finish_reason=finish_reason,
+                )
+            ]
         )
 
     return SimpleNamespace(
@@ -187,6 +193,53 @@ class AnalyzeBatchTests(unittest.TestCase):
         self.assertIn("seen_before: true", user)
         self.assertIn("Old story one", user)
 
+    def test_requests_json_mode(self):
+        calls = []
+        payload = json.dumps({"items": [entry(0)]})
+        client = make_client(payload, calls)
+
+        app.analyze_batch(client, [make_item(0)])
+
+        self.assertEqual(calls[0]["response_format"], {"type": "json_object"})
+
+    def test_long_summary_truncated(self):
+        calls = []
+        payload = json.dumps({"items": [entry(0)]})
+        client = make_client(payload, calls)
+        item = make_item(0)
+        item["summary"] = "A" * 2000
+
+        app.analyze_batch(client, [item])
+
+        user = calls[0]["messages"][1]["content"]
+        self.assertIn("A" * 1500, user)
+        self.assertNotIn("A" * 1501, user)
+
+    def test_finish_reason_length_logged(self):
+        calls = []
+        payload = json.dumps({"items": [entry(0)]})
+        client = make_client(payload, calls, finish_reason="length")
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        app.log.addHandler(handler)
+        try:
+            app.analyze_batch(client, [make_item(0)])
+        finally:
+            app.log.removeHandler(handler)
+
+        self.assertTrue(any("обрезан" in message for message in records))
+
+
+class AnalyzeNewsTests(unittest.TestCase):
+    def test_single_timeout_longer_than_http_timeout(self):
+        calls = []
+        client = make_client("ok", calls)
+
+        app.analyze_news(client, "Title", "Summary")
+
+        self.assertGreater(calls[0]["timeout"], app.HTTP_TIMEOUT)
+
 
 class AnalyzeCandidatesBatchTests(unittest.TestCase):
     def test_uses_batch_and_keeps_duplicate_links(self):
@@ -210,7 +263,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         original = app.analyze_batch
         app.analyze_batch = fake_batch
         try:
-            analyzed, rest = app.analyze_candidates(items, object())
+            analyzed, rest, _ = app.analyze_candidates(items, object())
         finally:
             app.analyze_batch = original
 
@@ -235,7 +288,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         app.analyze_batch = lambda client, items, recent=None: None
         app.analyze_news = fake_news
         try:
-            analyzed, _ = app.analyze_candidates(items, object())
+            analyzed, _, _ = app.analyze_candidates(items, object())
         finally:
             app.analyze_batch = original_batch
             app.analyze_news = original_news
@@ -262,13 +315,35 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         app.analyze_batch = broken_batch
         app.analyze_news = fake_news
         try:
-            analyzed, _ = app.analyze_candidates(items, object())
+            analyzed, _, _ = app.analyze_candidates(items, object())
         finally:
             app.analyze_batch = original_batch
             app.analyze_news = original_news
 
         self.assertEqual(len(analyzed), 1)
         self.assertEqual(calls, ["News #0"])
+
+    def test_broken_batch_json_falls_back(self):
+        calls: list[dict] = []
+        client = make_client("не json", calls)
+        fallback: list[str] = []
+
+        def fake_news(client, title, summary):
+            fallback.append(title)
+            return "[Критичность: 3] Суть: т."
+
+        original_news = app.analyze_news
+        app.analyze_news = fake_news
+        try:
+            analyzed, _unanalyzed, failed = app.analyze_candidates(
+                [make_item(0)], client
+            )
+        finally:
+            app.analyze_news = original_news
+
+        self.assertEqual(fallback, ["News #0"])
+        self.assertEqual(len(analyzed), 1)
+        self.assertEqual(failed, 0)
 
     def test_failed_analysis_goes_to_unanalyzed(self):
         items = [make_item(0), make_item(1)]
@@ -284,13 +359,14 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         app.analyze_batch = failing_batch
         app.analyze_news = failing_news
         try:
-            analyzed, unanalyzed = app.analyze_candidates(items, object())
+            analyzed, unanalyzed, failed = app.analyze_candidates(items, object())
         finally:
             app.analyze_batch = original_batch
             app.analyze_news = original_news
 
         self.assertEqual(analyzed, [])
         self.assertEqual(len(unanalyzed), 2)
+        self.assertEqual(failed, 2)
 
     def test_failed_analysis_over_budget_order(self):
         items = [make_item(index) for index in range(25)]
@@ -306,13 +382,40 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         app.analyze_batch = failing_batch
         app.analyze_news = failing_news
         try:
-            analyzed, unanalyzed = app.analyze_candidates(items, object())
+            analyzed, unanalyzed, failed = app.analyze_candidates(items, object())
         finally:
             app.analyze_batch = original_batch
             app.analyze_news = original_news
 
         self.assertEqual(analyzed, [])
         self.assertEqual(len(unanalyzed), 25)
+        self.assertEqual(failed, 20)
+
+    def test_api_error_skips_fallback_and_goes_unanalyzed(self):
+        items = [make_item(0), make_item(1)]
+        fallback_calls: list[str] = []
+
+        def api_batch(client, chunk, recent=None):
+            raise app.APIError("insufficient balance", request=None, body=None)
+
+        def fake_news(client, title, summary):
+            fallback_calls.append(title)
+            return "[Критичность: 3] Суть: т."
+
+        original_batch = app.analyze_batch
+        original_news = app.analyze_news
+        app.analyze_batch = api_batch
+        app.analyze_news = fake_news
+        try:
+            analyzed, unanalyzed, failed = app.analyze_candidates(items, object())
+        finally:
+            app.analyze_batch = original_batch
+            app.analyze_news = original_news
+
+        self.assertEqual(analyzed, [])
+        self.assertEqual(len(unanalyzed), 2)
+        self.assertEqual(failed, 2)
+        self.assertEqual(fallback_calls, [])
 
     def test_cross_duplicate_flag_stored(self):
         items = [make_item(0)]
@@ -333,7 +436,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         original = app.analyze_batch
         app.analyze_batch = fake_batch
         try:
-            analyzed, _ = app.analyze_candidates(items, object())
+            analyzed, _, _ = app.analyze_candidates(items, object())
         finally:
             app.analyze_batch = original
 
@@ -367,7 +470,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         original = app.analyze_batch
         app.analyze_batch = fake_batch
         try:
-            analyzed, _ = app.analyze_candidates([item], object())
+            analyzed, _, _ = app.analyze_candidates([item], object())
         finally:
             app.analyze_batch = original
             app._recent_titles = original_titles

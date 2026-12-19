@@ -31,7 +31,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import feedparser
 import requests
-from openai import AuthenticationError, OpenAI
+from openai import APIError, AuthenticationError, OpenAI
 
 # ---------------------------------------------------------------------------
 # Конфигурация
@@ -65,6 +65,10 @@ ANALYSIS_PROMPT = (
 ANALYSIS_BATCH_SIZE = 10
 ANALYSIS_BATCH_TIMEOUT = 120
 ANALYSIS_BATCH_MAX_TOKENS = 4096
+# Длинные summary режем, чтобы не раздувать вход батча.
+ANALYSIS_SUMMARY_LIMIT = 1500
+# Одиночный анализ: таймаут больше клиентского HTTP_TIMEOUT (20 с).
+ANALYSIS_SINGLE_TIMEOUT = 60
 
 BATCH_ANALYSIS_PROMPT = (
     "Ты — аналитик кибербезопасности. Тебе дают пронумерованный список новостей. "
@@ -1175,6 +1179,7 @@ def analyze_news(client: OpenAI, title: str, summary: str) -> str:
         ],
         temperature=0.2,
         max_tokens=500,
+        timeout=ANALYSIS_SINGLE_TIMEOUT,
     )
 
     return (response.choices[0].message.content or "").strip()
@@ -1297,7 +1302,8 @@ def analyze_batch(
     новость как повтор через duplicate_of = -1.
     """
     numbered = [
-        f"[{index}] {item['title']}\n{item.get('summary') or 'Текст недоступен.'}"
+        f"[{index}] {item['title']}\n"
+        f"{(item.get('summary') or 'Текст недоступен.')[:ANALYSIS_SUMMARY_LIMIT]}"
         for index, item in enumerate(items)
     ]
     user_blocks = []
@@ -1321,9 +1327,13 @@ def analyze_batch(
             300 * len(items) + 300,
         ),
         timeout=ANALYSIS_BATCH_TIMEOUT,
+        response_format={"type": "json_object"},
     )
 
-    raw = (response.choices[0].message.content or "").strip()
+    choice = response.choices[0]
+    if getattr(choice, "finish_reason", None) == "length":
+        log.warning("[llm] ответ обрезан max_tokens, батч %d", len(items))
+    raw = (choice.message.content or "").strip()
     return _parse_batch_response(raw, len(items))
 
 
@@ -1700,16 +1710,19 @@ def _analyze_single(client: OpenAI, item: dict) -> str | None:
 def analyze_candidates(
     items: list[dict],
     client: OpenAI,
-) -> tuple[list[dict], list[dict]]:
+) -> tuple[list[dict], list[dict], int]:
     """Анализирует до ANALYZE_PER_CYCLE самых свежих статей пачками.
 
-    Один вызов LLM на пачку; при сбое — поштучный фолбэк. Ошибка одной
-    статьи не прерывает цикл; 401 от DeepSeek — прерывает.
+    Один вызов LLM на пачку; при битом/неполном ответе — поштучный фолбэк.
+    APIConnectionError/APITimeoutError/APIStatusError (кроме 401) — это
+    ошибка API, а не ответа: батч сразу уходит в unanalyzed без поштучных
+    вызовов. Возвращает (analyzed, unanalyzed, число упавших анализов).
     """
     ordered = sorted(items, key=lambda it: it.get("published") or "", reverse=True)
     budget = ordered[:ANALYZE_PER_CYCLE]
     analyzed: list[dict] = []
     unanalyzed: list[dict] = []
+    failed_analyses = 0
     recent = recent_titles_snapshot()
     if recent:
         log.info("[dedup] context: %d recent titles", len(recent))
@@ -1722,6 +1735,16 @@ def analyze_candidates(
         except AuthenticationError as exc:
             log.critical("FATAL: DeepSeek API key is invalid: %s", exc)
             raise
+        except APIError as exc:
+            # APIConnectionError и APITimeoutError — подклассы APIError.
+            log.error(
+                "LLM API недоступен, батч %d уходит без разбора: %s",
+                len(chunk),
+                exc,
+            )
+            unanalyzed.extend(dict(item) for item in chunk)
+            failed_analyses += len(chunk)
+            continue
         except Exception as exc:  # noqa: BLE001
             log.error("Батч-анализ не удался (%d новостей): %s", len(chunk), exc)
             entries = None
@@ -1738,6 +1761,7 @@ def analyze_candidates(
             if analysis is None:
                 # Не теряем новость: уйдёт в дайджест без разбора.
                 unanalyzed.append(dict(item))
+                failed_analyses += 1
                 continue
 
             duplicate_of = entry["duplicate_of"] if entry else None
@@ -1790,7 +1814,7 @@ def analyze_candidates(
             )
 
     unanalyzed.extend(dict(item) for item in ordered[ANALYZE_PER_CYCLE:])
-    return analyzed, unanalyzed
+    return analyzed, unanalyzed, failed_analyses
 
 
 def _pick_full_duplicate(group: list[dict]) -> dict:
@@ -2299,14 +2323,14 @@ def analyze_cycle(
     fresh: list[dict],
     client: OpenAI,
     seen_urls: SeenStore,
-) -> tuple[list[dict], list[dict], int, int, int, int]:
+) -> tuple[list[dict], list[dict], int, int, int, int, int]:
     """Анализирует новости и убирает дубли, найденные LLM/CVE.
 
-    Возвращает (analyzed, unanalyzed, cross_dupes, cve_skipped,
-    full_dupes, partial_dupes).
+    Возвращает (analyzed, unanalyzed, analysis_failed, cross_dupes,
+    cve_skipped, full_dupes, partial_dupes).
     """
     known_cves = recent_cves_snapshot()
-    analyzed, unanalyzed = analyze_candidates(fresh, client)
+    analyzed, unanalyzed, analysis_failed = analyze_candidates(fresh, client)
 
     cross_dupes = sum(1 for item in analyzed if item.get("cross_duplicate"))
     analyzed, cve_skipped = drop_cve_duplicates(analyzed, known_cves, seen_urls)
@@ -2316,6 +2340,7 @@ def analyze_cycle(
     return (
         analyzed,
         unanalyzed,
+        analysis_failed,
         cross_dupes,
         cve_skipped,
         full_dupes,
@@ -2421,6 +2446,7 @@ def process_all_feeds(
     (
         analyzed,
         unanalyzed,
+        analysis_failed,
         cross_dupes,
         cve_skipped,
         full_dupes,
@@ -2446,9 +2472,7 @@ def process_all_feeds(
     accounted = alerts_in_messages + digest_accounted + len(kev_articles)
     expected = len(analyzed) + len(unanalyzed) + len(kev_articles)
 
-    over_budget = max(0, len(fresh) - ANALYZE_PER_CYCLE)
     analysis_attempted = min(len(fresh), ANALYZE_PER_CYCLE)
-    analysis_failed = max(0, len(unanalyzed) - over_budget)
     failed_messages = len(batches) - sent_messages
 
     ru_missing = sum(1 for item in analyzed if not item.get("title_ru"))
@@ -2552,7 +2576,10 @@ def run_cycles(
                     "подряд завершились ошибкой. Проверьте логи.",
                 )
                 notify_at += 4
-            sleep_for = FAILURE_RETRY_SECONDS
+            sleep_for = min(
+                FAILURE_RETRY_SECONDS * 2 ** (consecutive_failures - 1),
+                CHECK_INTERVAL_SECONDS,
+            )
         else:
             consecutive_failures = 0
             notify_at = 2
