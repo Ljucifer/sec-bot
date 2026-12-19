@@ -9,6 +9,15 @@ from types import SimpleNamespace
 import app
 
 
+def messages_from_blocks(blocks, header="", limit=4000, separator="\n\n"):
+    """Собирает сообщения из group_blocks для проверок разбивки."""
+    groups = app.group_blocks(blocks, header, limit, separator)
+    return [
+        app.render_group(group, lambda block: block, header, separator)
+        for group in groups
+    ]
+
+
 class TelegramLengthTests(unittest.TestCase):
     def test_empty(self):
         self.assertEqual(app.telegram_length(""), 0)
@@ -61,42 +70,40 @@ class ExtractCriticalityTests(unittest.TestCase):
     def test_two_digit_rejected(self):
         self.assertIsNone(app.extract_criticality("Критичность: 12"))
 
-    def test_is_critical_semantics(self):
-        self.assertTrue(app.is_critical("[Критичность: 5]"))
-        self.assertTrue(app.is_critical("[Критичность: 4]"))
-        self.assertFalse(app.is_critical("[Критичность: 3]"))
+    def test_criticality_values(self):
+        self.assertEqual(app.extract_criticality("[Критичность: 5]"), 5)
+        self.assertEqual(app.extract_criticality("[Критичность: 4]"), 4)
+        self.assertEqual(app.extract_criticality("[Критичность: 3]"), 3)
 
 
-class PackBlocksTests(unittest.TestCase):
+class GroupBlocksTests(unittest.TestCase):
     def test_empty(self):
-        self.assertEqual(app.pack_blocks([]), [])
+        self.assertEqual(app.group_blocks([]), [])
 
     def test_single_oversized_block(self):
-        messages = app.pack_blocks(["A" * 5000], header="H", limit=100)
+        messages = messages_from_blocks(["A" * 5000], header="H", limit=100)
         self.assertEqual(len(messages), 1)
         self.assertLessEqual(app.telegram_length(messages[0]), 100)
         self.assertTrue(messages[0].endswith("…"))
 
     def test_exactly_limit(self):
-        messages = app.pack_blocks(["A" * 4000], header="", limit=4000)
-        self.assertEqual(messages, ["A" * 4000])
-        self.assertEqual(app.telegram_length(messages[0]), 4000)
+        self.assertEqual(app.group_blocks(["A" * 4000], "", 4000), [["A" * 4000]])
 
     def test_entity_at_boundary(self):
         block = "x" * 95 + "&amp;" + "y" * 100
-        messages = app.pack_blocks([block], header="", limit=98)
+        messages = messages_from_blocks([block], header="", limit=98)
         body = messages[0].rstrip("…")
         self.assertIsNone(app.ENTITY_TAIL_RE.search(body))
         self.assertLessEqual(app.telegram_length(messages[0]), 98)
 
     def test_emoji_at_boundary(self):
-        messages = app.pack_blocks(["🚨" * 100], header="📰", limit=51)
+        messages = messages_from_blocks(["🚨" * 100], header="📰", limit=51)
         for message in messages:
             self.assertLessEqual(app.telegram_length(message), 51)
 
     def test_splits_by_blocks_not_symbols(self):
         blocks = [f"{index}:" + "B" * 1500 for index in range(5)]
-        messages = app.pack_blocks(blocks, header="H", limit=4000)
+        messages = messages_from_blocks(blocks, header="H", limit=4000)
         self.assertGreater(len(messages), 1)
         for message in messages:
             self.assertLessEqual(app.telegram_length(message), 4000)
@@ -104,7 +111,7 @@ class PackBlocksTests(unittest.TestCase):
             self.assertEqual(sum(m.count(block) for m in messages), 1)
 
     def test_header_and_separator(self):
-        messages = app.pack_blocks(
+        messages = messages_from_blocks(
             ["one", "two"], header="🟡", limit=4000, separator="\n"
         )
         self.assertEqual(messages, ["🟡\none\ntwo"])
@@ -270,7 +277,7 @@ class FixtureTests(unittest.TestCase):
             )
             for index in range(count)
         ]
-        messages = app.pack_blocks(
+        messages = messages_from_blocks(
             blocks, header="🟡 <b>Контекст</b>", limit=4000, separator="\n"
         )
         self.assertTrue(messages)
@@ -298,7 +305,7 @@ class FixtureTests(unittest.TestCase):
             )
             for index in range(60)
         ]
-        messages = app.pack_blocks(blocks, header="🔴 <b>Алерты</b>", limit=4000)
+        messages = messages_from_blocks(blocks, header="🔴 <b>Алерты</b>", limit=4000)
         self.assertGreater(len(messages), 1)
         for message in messages:
             self.assertLessEqual(app.telegram_length(message), 4000)

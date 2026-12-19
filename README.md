@@ -26,7 +26,7 @@ CISA KEV (Known Exploited Vulnerabilities), просит DeepSeek оценить
   Из группы дублей остаётся самая информативная новость. Частичные
   (`partial` — раундапы и follow-up'ы) остаются. `story_dupes`, `story_max`
   и `kev_covered` тоже собирают статистику.
-- **Состояние в памяти** (`_recent_stories`, `_recent_titles`, `_seen_cves`)
+- **Состояние в памяти** (`_recent_stories`, `_recent_titles`)
   сбрасывается при рестарте контейнера.
 - **KEV ↔ RSS**: если новость покрывает CVE KEV-записи, KEV-строка
   подавляется — новость остаётся.
@@ -83,12 +83,13 @@ CISA KEV (Known Exploited Vulnerabilities), просит DeepSeek оценить
                              ▼
              дедупликация по seen_urls.json (ключ = ссылка)
                              ▼
-          DeepSeek: до 20 самых свежих (KEV — отдельным запросом)
-                             │  [Критичность: N] + Суть + Детали + TITLE_RU
+          DeepSeek: до 20 самых свежих, батчи по 10 (KEV — отдельным запросом)
+                             │  JSON: criticality, title_ru, summary_ru,
+                             │        details_ru, duplicate_of, overlap, seen_before
                              ▼
      классификация: 5 → 🔴, 4 → 🟡⚠️, 1–3 → 🟡, без анализа → 🟡·
                              ▼
-   pack_blocks(): разбивка по границам новостей, ≤ 4000 UTF-16 на сообщение
+   group_blocks(): разбивка по границам новостей, ≤ 4000 UTF-16 на сообщение
                              ▼
     🆕 KEV  →  🔴 Алерты (пачки по 5)  →  🟡 Контекст (строками)
                              ▼
@@ -102,10 +103,10 @@ CISA KEV (Known Exploited Vulnerabilities), просит DeepSeek оценить
 | CISA KEV | `requests` → JSON | сортировка по `dateAdded`, окно 7 дней, NVD-ссылки |
 | Перевод KEV | `openai` → DeepSeek | отдельный батч JSON; при ошибке — оригиналы |
 | Дедупликация | `seen_urls.json` | уже отправленное и дубли внутри цикла |
-| Анализ | `openai` SDK → DeepSeek | до `ANALYZE_PER_CYCLE` (20) самых свежих |
+| Анализ | `openai` SDK → DeepSeek | до `ANALYZE_PER_CYCLE` (20) самых свежих; батчи по 10 в JSON-режиме, поштучный фолбэк при битом ответе |
 | Локализация | `extract_title_ru()` | `TITLE_RU` вырезается из разбора; fallback — оригинал |
 | Классификация | `extract_criticality()` | 5 → 🔴, 4 → 🟡⚠️, 1–3 и без анализа → 🟡 |
-| Разбивка | `pack_blocks()` | по границам новостей, ≤ `DIGEST_SPLIT_LIMIT` (4000) UTF-16 |
+| Разбивка | `group_blocks()` | по границам новостей, ≤ `DIGEST_SPLIT_LIMIT` (4000) UTF-16 |
 | Доставка | `requests` → Telegram API | KEV → алерты → контекст; `seen_urls` батчем после успеха |
 
 ---
@@ -221,8 +222,9 @@ CISA (`/cybersecurity-advisories/all.xml`) убрана: их CDN (Akamai) от�
   `summary = "{shortDescription} Required action: {requiredAction}"`,
   `published` — `dateAdded` в ISO 8601, `is_kev = True`.
 
-В фазе 1 KEV-статьи **только логируются** (`[KEV] new: ...`), в Telegram не
-уходят — отправка появится в фазе 2. Именно этот поток вытащил Brotli2Shell
+KEV-записи уходят в Telegram отдельным сообщением «🆕 CISA KEV» и
+переводятся отдельным запросом; если CVE KEV-записи уже освещён новостью,
+строка KEV подавляется. Именно этот поток вытащил Brotli2Shell
 (CVE-2026-111497, `dateAdded 2026-10-27`), который RSS-ленты к тому моменту
 уже вытеснили.
 
@@ -245,8 +247,8 @@ CISA (`/cybersecurity-advisories/all.xml`) убрана: их CDN (Akamai) от�
   `title:<заголовок>`, чтобы записи без `link` не схлопывались в один пустой ключ.
 - **KEV-статьи** используют NVD-ссылку (`https://nvd.nist.gov/vuln/detail/CVE-…`)
   как ключ — она уникальна и стабильна. После успешной отправки KEV-сообщения
-  ссылки попадают в `seen_urls.json` наравне с RSS. `_reported_kev` в памяти
-  остаётся страховкой от повторного лога в рамках одного процесса.
+  ссылки попадают в `seen_urls.json` наравне с RSS; если отправка не удалась,
+  запись будет получена снова в следующем цикле.
 - **Проверка** стоит до обращения к LLM: дубль не тратит токены и время.
 - **Запись** — батчем, после успешной отправки конкретного сообщения: в историю
   попадают только ссылки из него. Если сообщение упало, его новости остаются
@@ -287,6 +289,12 @@ CISA (`/cybersecurity-advisories/all.xml`) убрана: их CDN (Akamai) от�
   `seen_before: true`. В `[cycle]` это `cross_dupes`, в логе —
   `[dedup] LLM cross full: … ≈ …`. Полные межцикловые дубли не отправляются,
   частичные остаются.
+- **Подтверждение LLM-дублей**: предложение модели удалить полный дубль
+  (`overlap=full` внутри пачки или `seen_before`/cross) принимается только
+  при детерминированном подтверждении: пересекаются CVE **или** Jaccard
+  заголовков ≥ `LLM_CONFIRM_SIMILARITY` (0.10) и нет конфликта CVE.
+  Иначе новость остаётся, в логе — `[dedup] LLM unconfirmed (0.xx): A ≈ B`,
+  в `[cycle]` — счётчик `llm_unconfirmed`.
 - **CVE-дубли**: CVE берём из заголовка, summary, ссылки и разбора LLM.
   Если все CVE новости уже встречались в отправленном за окно контекста —
   новость пропускается без обращения к модели; раундап с хотя бы одним новым
@@ -392,7 +400,7 @@ docker compose restart                          # и отправить всё �
 2026-11-04 13:35:12 [INFO] sec-bot: Читаю ленту: https://www.securityweek.com/feed/
 2026-11-04 13:35:12 [INFO] sec-bot: [RSS] https://www.securityweek.com/feed/: collected 9 of 10 in 24 h
 2026-11-04 13:35:13 [INFO] sec-bot: [RSS] https://thehackernews.com/feeds/posts/default: collected 13 of 20 in 24 h
-2026-11-04 13:35:21 [INFO] sec-bot: [cycle] collected=39 kev=0 rss_new=2 window_dropped=56 dup_seen=37 dup_cycle=0 analyzed=2 ru_missing=0 cve_total=2 cve_dupes=0 story_dupes=0 story_max=0.00 kev_covered=0 cve_skipped=0 full_dupes=0 partial_dupes=0 cross_dupes=0 alerts=0 digest=2 messages=1 delivered=2 seen=142 dry_run=False
+2026-11-04 13:35:21 [INFO] sec-bot: [cycle] collected=39 kev=0 rss_new=2 window_dropped=56 dup_seen=37 dup_cycle=0 analyzed=2 ru_missing=0 llm_unconfirmed=0 story_dupes=0 story_max=0.00 kev_covered=0 cve_skipped=0 full_dupes=0 partial_dupes=0 cross_dupes=0 alerts=0 digest=2 messages=1 delivered=2 seen=142 dry_run=False
 2026-11-04 13:35:21 [INFO] sec-bot: Сплю 6 ч до следующей проверки
 ```
 
@@ -424,7 +432,7 @@ python -m unittest discover -s tests -v
 
 То же самое прогоняется в CI (GitHub Actions) на каждый push и PR:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Конфиги — в
-[`pyproject.toml`](pyproject.toml). Тестов — 92.
+[`pyproject.toml`](pyproject.toml). Тестов — 183.
 
 ---
 

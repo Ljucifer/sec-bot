@@ -244,6 +244,8 @@ class AnalyzeNewsTests(unittest.TestCase):
 class AnalyzeCandidatesBatchTests(unittest.TestCase):
     def test_uses_batch_and_keeps_duplicate_links(self):
         items = [make_item(index) for index in range(25)]
+        for item in items:
+            item["title"] += " CVE-2026-1111"
         chunks: list[int] = []
 
         def fake_batch(client, chunk, recent=None):
@@ -263,7 +265,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         original = app.analyze_batch
         app.analyze_batch = fake_batch
         try:
-            analyzed, rest, _ = app.analyze_candidates(items, object())
+            analyzed, rest, _, _ = app.analyze_candidates(items, object())
         finally:
             app.analyze_batch = original
 
@@ -274,6 +276,24 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         self.assertEqual(analyzed[1]["duplicate_of"], 0)
         self.assertEqual(analyzed[1]["overlap"], "full")
         self.assertEqual(analyzed[0]["criticality"], 3)
+
+    def test_unconfirmed_full_duplicate_is_kept(self):
+        items = [make_item(0), make_item(1)]
+
+        def fake_batch(client, chunk, recent=None):
+            return [entry(0), entry(1, duplicate_of=0)]
+
+        original = app.analyze_batch
+        app.analyze_batch = fake_batch
+        try:
+            analyzed, _, _, unconfirmed = app.analyze_candidates(items, object())
+        finally:
+            app.analyze_batch = original
+
+        self.assertEqual(len(analyzed), 2)
+        self.assertIsNone(analyzed[1]["duplicate_of"])
+        self.assertEqual(analyzed[1]["overlap"], "none")
+        self.assertEqual(unconfirmed, 1)
 
     def test_falls_back_to_single_calls(self):
         items = [make_item(index) for index in range(3)]
@@ -288,7 +308,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         app.analyze_batch = lambda client, items, recent=None: None
         app.analyze_news = fake_news
         try:
-            analyzed, _, _ = app.analyze_candidates(items, object())
+            analyzed, _, _, _ = app.analyze_candidates(items, object())
         finally:
             app.analyze_batch = original_batch
             app.analyze_news = original_news
@@ -315,7 +335,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         app.analyze_batch = broken_batch
         app.analyze_news = fake_news
         try:
-            analyzed, _, _ = app.analyze_candidates(items, object())
+            analyzed, _, _, _ = app.analyze_candidates(items, object())
         finally:
             app.analyze_batch = original_batch
             app.analyze_news = original_news
@@ -335,7 +355,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         original_news = app.analyze_news
         app.analyze_news = fake_news
         try:
-            analyzed, _unanalyzed, failed = app.analyze_candidates(
+            analyzed, _unanalyzed, failed, _ = app.analyze_candidates(
                 [make_item(0)], client
             )
         finally:
@@ -359,7 +379,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         app.analyze_batch = failing_batch
         app.analyze_news = failing_news
         try:
-            analyzed, unanalyzed, failed = app.analyze_candidates(items, object())
+            analyzed, unanalyzed, failed, _ = app.analyze_candidates(items, object())
         finally:
             app.analyze_batch = original_batch
             app.analyze_news = original_news
@@ -382,7 +402,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         app.analyze_batch = failing_batch
         app.analyze_news = failing_news
         try:
-            analyzed, unanalyzed, failed = app.analyze_candidates(items, object())
+            analyzed, unanalyzed, failed, _ = app.analyze_candidates(items, object())
         finally:
             app.analyze_batch = original_batch
             app.analyze_news = original_news
@@ -407,7 +427,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         app.analyze_batch = api_batch
         app.analyze_news = fake_news
         try:
-            analyzed, unanalyzed, failed = app.analyze_candidates(items, object())
+            analyzed, unanalyzed, failed, _ = app.analyze_candidates(items, object())
         finally:
             app.analyze_batch = original_batch
             app.analyze_news = original_news
@@ -418,7 +438,16 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         self.assertEqual(fallback_calls, [])
 
     def test_cross_duplicate_flag_stored(self):
-        items = [make_item(0)]
+        original_titles = app._recent_titles
+        app._recent_titles = [
+            {
+                "ts": time.time(),
+                "title": "Old FortiWeb flaw CVE-2026-4444",
+                "cves": {"CVE-2026-4444"},
+            }
+        ]
+        item = make_item(0)
+        item["title"] = "Fresh FortiWeb flaw CVE-2026-4444"
 
         def fake_batch(client, chunk, recent=None):
             return [
@@ -436,9 +465,10 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         original = app.analyze_batch
         app.analyze_batch = fake_batch
         try:
-            analyzed, _, _ = app.analyze_candidates(items, object())
+            analyzed, _, _, _ = app.analyze_candidates([item], object())
         finally:
             app.analyze_batch = original
+            app._recent_titles = original_titles
 
         self.assertTrue(analyzed[0]["cross_duplicate"])
 
@@ -470,13 +500,14 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         original = app.analyze_batch
         app.analyze_batch = fake_batch
         try:
-            analyzed, _, _ = app.analyze_candidates([item], object())
+            analyzed, _, _, unconfirmed = app.analyze_candidates([item], object())
         finally:
             app.analyze_batch = original
             app._recent_titles = original_titles
 
         self.assertFalse(analyzed[0]["cross_duplicate"])
         self.assertEqual(analyzed[0]["overlap"], "none")
+        self.assertEqual(unconfirmed, 1)
 
     def test_auth_error_propagates(self):
         original = app.analyze_batch
@@ -687,30 +718,99 @@ class RecentTitlesTests(unittest.TestCase):
             self.assertEqual(app.recent_titles_snapshot(), [])
 
 
-class CrossCveGuardTests(unittest.TestCase):
-    def test_conflicting_cves(self):
-        self.assertTrue(
-            app._cross_cves_conflict(
-                {"title": "FortiWeb flaw CVE-2026-2222", "summary": "", "link": ""},
-                {"title": "SAP flaw", "cves": {"CVE-2026-1111"}},
-            )
+class LlmConfirmationTests(unittest.TestCase):
+    TRUE_PAIRS = [
+        (
+            "1Password",
+            "1Password customer data stolen after employee GitHub account breach",
+            "1Password Breach Exposes Customer Data, Internal Source Code",
+        ),
+        (
+            "1Password-THN",
+            "1Password Hacked, Customer Data and Source Code Stolen in GitHub Account Breach",
+            "1Password customer data stolen after employee GitHub account breach",
+        ),
+        (
+            "PHP",
+            "PHP Patches 5 Critical Flaws, Including Decades-Old Command Execution Bugs "
+            "in Its Apache Module",
+            "PHP fixes two critical RCE flaws in Apache mod_php",
+        ),
+        (
+            "Acronis",
+            "Fresh Acronis cPanel Backup Plugin Flaws Exploited in Attacks",
+            "Hackers Exploit Two Acronis Backup Plugin Flaws Threatening Linux Hosting Servers",
+        ),
+        (
+            "Cisco",
+            "Cisco Discloses Actively Exploited CVSS 10.0 VPN RCE Flaw in ASA and FTD Firewalls",
+            "Cisco warns of max severity ASA, FTD firewall flaw exploited in attacks",
+        ),
+        (
+            "RandReaper",
+            "RandReaper UEFI Wiper Targets Israeli Security Ecosystem",
+            "RandReaper UEFI data wiper poses as Windows CHKDSK while erasing drives",
+        ),
+        (
+            "Polish",
+            "Polish energy giants hit by cyberattacks disrupting gas station sales",
+            "Hackers Hit 2 Polish Energy Companies, Cause Disruption",
+        ),
+        (
+            "IIS2Bleed",
+            "Microsoft: Windows IIS2Bleed flaw now exploited in attacks",
+            "Microsoft Flags In-the-Wild Exploitation of IIS2Bleed Vulnerability",
+        ),
+        (
+            "DOJ",
+            "Hackers Breach U.S. Justice Department Emergency Alert System "
+            "Using AI-Assisted Attack Tools",
+            "US Justice Department confirms cyberattack amid AI hacking wave",
+        ),
+    ]
+
+    def test_historical_pairs_are_confirmed(self):
+        for name, first, second in self.TRUE_PAIRS:
+            with self.subTest(name=name):
+                confirmed, score = app._confirm_llm_duplicate(
+                    set(), first, second, set()
+                )
+
+                self.assertTrue(confirmed, f"{name}: {score:.3f}")
+                self.assertGreaterEqual(score, app.LLM_CONFIRM_SIMILARITY)
+
+    def test_different_cves_reject(self):
+        confirmed, score = app._confirm_llm_duplicate(
+            {"CVE-2026-142383"},
+            "Hackers exploit critical FortiWeb flaw to create rogue admin accounts",
+            "Hackers Exploit CVSS 10.0 SAP NetWeaver Flaw to Target Privileged Accounts",
+            {"CVE-2026-120017"},
         )
 
-    def test_same_cve_no_conflict(self):
-        self.assertFalse(
-            app._cross_cves_conflict(
-                {"title": "Flaw CVE-2026-1111", "summary": "", "link": ""},
-                {"title": "Old", "cves": {"CVE-2026-1111"}},
-            )
+        self.assertFalse(confirmed)
+        # Jaccard сам по себе прошёл бы порог; спасает только конфликт CVE.
+        self.assertGreaterEqual(score, app.LLM_CONFIRM_SIMILARITY)
+
+    def test_same_cve_confirms_even_with_low_similarity(self):
+        confirmed, _score = app._confirm_llm_duplicate(
+            {"CVE-2026-1111"},
+            "Completely different headline about network gear",
+            "Gardening tips for spring",
+            {"CVE-2026-1111"},
         )
 
-    def test_missing_cves_no_conflict(self):
-        self.assertFalse(
-            app._cross_cves_conflict(
-                {"title": "No identifiers", "summary": "", "link": ""},
-                {"title": "Old", "cves": {"CVE-2026-1111"}},
-            )
+        self.assertTrue(confirmed)
+
+    def test_no_cves_low_similarity_rejected(self):
+        confirmed, score = app._confirm_llm_duplicate(
+            set(),
+            "Quantum computing breakthrough",
+            "Gardening tips for spring",
+            set(),
         )
+
+        self.assertFalse(confirmed)
+        self.assertLess(score, app.LLM_CONFIRM_SIMILARITY)
 
 
 if __name__ == "__main__":

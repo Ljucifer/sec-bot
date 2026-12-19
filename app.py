@@ -144,14 +144,15 @@ RECENT_TITLES_TTL = 24 * 60 * 60
 RECENT_TITLES_LIMIT = 60
 _recent_titles: list[dict] = []
 
-# CVE, встреченные в этом процессе: для «сухой» статистики дублей.
-_seen_cves: set[str] = set()
-
 # Детект дублей-историй: совпадение CVE или почти идентичный заголовок (48 ч).
 STORY_TTL_SECONDS = 48 * 60 * 60
 STORY_SIMILARITY = 0.85
 # Ниже порога, но выше этого значения — логируем «почти совпадение» для калибровки.
 STORY_NEAR_MISS = 0.4
+# Порог Jaccard для подтверждения дубля, предложенного LLM.
+# Исторические подтверждённые пары: минимум 0.125 (DOJ), 1Password — 0.333,
+# PHP — 0.235, Acronis — 0.267. 0.10 ловит все; CVE-конфликт отсекается отдельно.
+LLM_CONFIRM_SIMILARITY = 0.10
 STORY_STOPWORDS = frozenset(
     {
         "the", "and", "for", "with", "from", "that", "says", "after",
@@ -656,35 +657,6 @@ def item_cves(item: dict) -> set[str]:
     return extract_cves(text)
 
 
-def cve_stats(rss_items: list[dict], kev_articles: list[dict]) -> tuple[int, int]:
-    """Сухая статистика по CVE: (уникальных в пуле, статей с повторным CVE).
-
-    Поведение не меняет — только считает и пополняет `_seen_cves`, чтобы
-    оценить, сколько новостей склеилось бы при CVE-дедупликации.
-    """
-    known = set(_seen_cves)
-    total: set[str] = set()
-
-    for article in kev_articles:
-        cve_id = str(article.get("cve_id") or "").upper()
-        if cve_id:
-            total.add(cve_id)
-            known.add(cve_id)
-
-    duplicates = 0
-    for item in rss_items:
-        cves = item_cves(item)
-        if not cves:
-            continue
-        total.update(cves)
-        if cves & known:
-            duplicates += 1
-        known.update(cves)
-
-    _seen_cves.update(known)
-    return len(total), duplicates
-
-
 def _story_words(title: str) -> set[str]:
     """Значимые слова заголовка: без стоп-слов; числа тоже важны (версии)."""
     words = re.findall(r"[a-z0-9]+", title.lower())
@@ -822,28 +794,26 @@ def _best_recent_match(title: str, recent: list[str]) -> str:
     return best or "—"
 
 
-def _best_recent_entry(title: str) -> dict | None:
-    """Ближайшая ранее отправленная новость (с CVE) по словам."""
+def _best_recent_entry(
+    title: str,
+    cves: set[str] | None = None,
+) -> dict | None:
+    """Лучшая старая пара: с общим CVE (если есть), иначе по словам."""
     now = time.time()
     _prune_recent_titles(now)
     words = _story_words(title)
     best: dict | None = None
-    best_score = 0.0
+    best_score = -1.0
+    fallback: dict | None = None
+    fallback_score = -1.0
     for entry in _recent_titles:
         score = _story_similarity(words, _story_words(entry["title"]))
-        if score > best_score:
-            best = entry
-            best_score = score
-    return best
-
-
-def _cross_cves_conflict(item: dict, recent: dict | None, analysis: str = "") -> bool:
-    """True, если у новости и старого совпадения есть CVE и они не пересекаются."""
-    if recent is None:
-        return False
-    item_cves_set = item_cves(item) | extract_cves(analysis)
-    recent_cves = recent.get("cves") or set()
-    return bool(item_cves_set and recent_cves and not (item_cves_set & recent_cves))
+        if score > fallback_score:
+            fallback, fallback_score = entry, score
+        if cves and (entry.get("cves") or set()) & cves:
+            if score > best_score:
+                best, best_score = entry, score
+    return best or fallback
 
 
 def _story_similarity(words: set[str], other: set[str]) -> float:
@@ -852,6 +822,26 @@ def _story_similarity(words: set[str], other: set[str]) -> float:
         return 0.0
     union = words | other
     return len(words & other) / len(union) if union else 0.0
+
+
+def _cve_conflict(left: set[str], right: set[str]) -> bool:
+    """True, если у обеих сторон есть CVE и они не пересекаются."""
+    return bool(left and right and left.isdisjoint(right))
+
+
+def _confirm_llm_duplicate(
+    item_cves: set[str],
+    item_title: str,
+    pair_title: str,
+    pair_cves: set[str],
+) -> tuple[bool, float]:
+    """Подтверждает предложение LLM по CVE или Jaccard заголовков."""
+    score = _story_similarity(_story_words(item_title), _story_words(pair_title))
+    if _cve_conflict(item_cves, pair_cves):
+        return False, score
+    if item_cves & pair_cves:
+        return True, score
+    return score >= LLM_CONFIRM_SIMILARITY, score
 
 
 def best_story_match(
@@ -938,18 +928,6 @@ def _kev_covered_pairs(
         if news is not None:
             pairs.append((article, news))
     return pairs
-
-
-def kev_covered_by_news(kev_articles: list[dict], news_items: list[dict]) -> int:
-    """Сухой детект: сколько KEV-записей уже освещены новостью (по CVE)."""
-    pairs = _kev_covered_pairs(kev_articles, news_items)
-    for article, news in pairs:
-        log.info(
-            "[dedup] KEV covered by news: %s ≈ %s",
-            str(article.get("cve_id") or "").upper(),
-            news.get("title"),
-        )
-    return len(pairs)
 
 
 def suppress_covered_kev(
@@ -1073,12 +1051,6 @@ def partition_story_duplicates(
             _recent_stories.append(_story_entry(item))
 
     return final_unique, dropped, max_score
-
-
-def story_dupes_stats(items: list[dict]) -> tuple[int, float]:
-    """Совместимость: (сколько дублей, максимальное сходство)."""
-    _, duplicates, max_score = partition_story_duplicates(items)
-    return len(duplicates), max_score
 
 
 def iso_date(raw: str) -> str | None:
@@ -1343,12 +1315,6 @@ def extract_criticality(analysis: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def is_critical(analysis: str) -> bool:
-    """True, если LLM оценил новость на 4 или 5 (0-day, массовый взлом)."""
-    score = extract_criticality(analysis)
-    return score is not None and score >= 4
-
-
 def telegram_length(text: str) -> int:
     """Длина текста в UTF-16 code units — так считает лимит Telegram.
 
@@ -1543,7 +1509,7 @@ def split_items(
     separator: str = "\n\n",
     max_items: int | None = None,
 ) -> list[list[dict]]:
-    """Делит статьи на группы под сообщения по тем же правилам, что pack_blocks."""
+    """Делит статьи на группы под сообщения по тем же правилам, что group_blocks."""
     if not items:
         return []
 
@@ -1556,24 +1522,6 @@ def split_items(
         result.append(items[position : position + len(group)])
         position += len(group)
     return result
-
-
-def pack_blocks(
-    blocks: list[str],
-    header: str = "",
-    limit: int = DIGEST_SPLIT_LIMIT,
-    separator: str = "\n\n",
-) -> list[str]:
-    """Раскладывает блоки по сообщениям, не превышая `limit` (UTF-16).
-
-    Обёртка над group_blocks(); используется в тестах и простых случаях.
-    """
-    header = _prepare_header(header, limit)
-    messages: list[str] = []
-    for group in group_blocks(blocks, header, limit, separator):
-        body = separator.join(group)
-        messages.append(f"{header}{separator}{body}" if header else body)
-    return messages
 
 
 def mask_secret(text: str, secret: str) -> str:
@@ -1707,22 +1655,32 @@ def _analyze_single(client: OpenAI, item: dict) -> str | None:
     return analysis
 
 
+def _entry_cves(item: dict, entry: dict | None) -> set[str]:
+    """CVE новости из данных и её батч-разбора (если он есть)."""
+    cves = item_cves(item)
+    if entry and entry.get("criticality") is not None:
+        cves |= extract_cves(_compose_analysis(entry))
+    return cves
+
+
 def analyze_candidates(
     items: list[dict],
     client: OpenAI,
-) -> tuple[list[dict], list[dict], int]:
+) -> tuple[list[dict], list[dict], int, int]:
     """Анализирует до ANALYZE_PER_CYCLE самых свежих статей пачками.
 
     Один вызов LLM на пачку; при битом/неполном ответе — поштучный фолбэк.
     APIConnectionError/APITimeoutError/APIStatusError (кроме 401) — это
     ошибка API, а не ответа: батч сразу уходит в unanalyzed без поштучных
-    вызовов. Возвращает (analyzed, unanalyzed, число упавших анализов).
+    вызовов. Возвращает (analyzed, unanalyzed, число упавших анализов,
+    число неподтверждённых предложений LLM).
     """
     ordered = sorted(items, key=lambda it: it.get("published") or "", reverse=True)
     budget = ordered[:ANALYZE_PER_CYCLE]
     analyzed: list[dict] = []
     unanalyzed: list[dict] = []
     failed_analyses = 0
+    unconfirmed = 0
     recent = recent_titles_snapshot()
     if recent:
         log.info("[dedup] context: %d recent titles", len(recent))
@@ -1770,14 +1728,29 @@ def analyze_candidates(
             duplicate_key = None
             if duplicate_of is not None and 0 <= duplicate_of < len(chunk):
                 duplicate_key = chunk[duplicate_of].get("key")
-            if cross:
-                recent_entry = _best_recent_entry(str(item.get("title") or ""))
-                if _cross_cves_conflict(item, recent_entry, str(analysis)):
+
+            cves_now = item_cves(item) | extract_cves(str(analysis))
+
+            if cross and overlap == "full":
+                recent_entry = _best_recent_entry(
+                    str(item.get("title") or ""), cves_now
+                )
+                pair_title = str((recent_entry or {}).get("title") or "")
+                pair_cves = set((recent_entry or {}).get("cves") or set())
+                confirmed, score = _confirm_llm_duplicate(
+                    cves_now,
+                    str(item.get("title") or ""),
+                    pair_title,
+                    pair_cves,
+                )
+                if not confirmed:
                     log.info(
-                        "[dedup] cross rejected (different CVE): %s ≈ %s",
+                        "[dedup] LLM unconfirmed (%.2f): %s ≈ %s",
+                        score,
                         item.get("title"),
-                        (recent_entry or {}).get("title"),
+                        pair_title or "—",
                     )
+                    unconfirmed += 1
                     cross = False
                     overlap = "none"
                     duplicate_of = None
@@ -1789,6 +1762,46 @@ def analyze_candidates(
                         item.get("title"),
                         _best_recent_match(str(item.get("title") or ""), recent),
                     )
+            elif (
+                overlap == "full"
+                and duplicate_of is not None
+                and 0 <= duplicate_of < len(chunk)
+            ):
+                pair_item = chunk[duplicate_of]
+                pair_entry = entries[duplicate_of] if entries else None
+                confirmed, score = _confirm_llm_duplicate(
+                    cves_now,
+                    str(item.get("title") or ""),
+                    str(pair_item.get("title") or ""),
+                    _entry_cves(pair_item, pair_entry),
+                )
+                if not confirmed:
+                    log.info(
+                        "[dedup] LLM unconfirmed (%.2f): %s ≈ %s",
+                        score,
+                        item.get("title"),
+                        pair_item.get("title"),
+                    )
+                    unconfirmed += 1
+                    overlap = "none"
+                    duplicate_of = None
+                    duplicate_key = None
+                elif 0 <= duplicate_of < offset:
+                    log.info(
+                        "[dedup] LLM %s: #%d ≈ #%d: %s ≈ %s",
+                        overlap,
+                        offset,
+                        duplicate_of,
+                        item.get("title"),
+                        pair_item.get("title"),
+                    )
+            elif cross:
+                log.info(
+                    "[dedup] LLM cross %s: %s ≈ %s",
+                    overlap,
+                    item.get("title"),
+                    _best_recent_match(str(item.get("title") or ""), recent),
+                )
             elif duplicate_of is not None and 0 <= duplicate_of < offset:
                 log.info(
                     "[dedup] LLM %s: #%d ≈ #%d: %s ≈ %s",
@@ -1814,7 +1827,7 @@ def analyze_candidates(
             )
 
     unanalyzed.extend(dict(item) for item in ordered[ANALYZE_PER_CYCLE:])
-    return analyzed, unanalyzed, failed_analyses
+    return analyzed, unanalyzed, failed_analyses, unconfirmed
 
 
 def _pick_full_duplicate(group: list[dict]) -> dict:
@@ -2323,14 +2336,16 @@ def analyze_cycle(
     fresh: list[dict],
     client: OpenAI,
     seen_urls: SeenStore,
-) -> tuple[list[dict], list[dict], int, int, int, int, int]:
+) -> tuple[list[dict], list[dict], int, int, int, int, int, int]:
     """Анализирует новости и убирает дубли, найденные LLM/CVE.
 
-    Возвращает (analyzed, unanalyzed, analysis_failed, cross_dupes,
-    cve_skipped, full_dupes, partial_dupes).
+    Возвращает (analyzed, unanalyzed, analysis_failed, llm_unconfirmed,
+    cross_dupes, cve_skipped, full_dupes, partial_dupes).
     """
     known_cves = recent_cves_snapshot()
-    analyzed, unanalyzed, analysis_failed = analyze_candidates(fresh, client)
+    analyzed, unanalyzed, analysis_failed, llm_unconfirmed = analyze_candidates(
+        fresh, client
+    )
 
     cross_dupes = sum(1 for item in analyzed if item.get("cross_duplicate"))
     analyzed, cve_skipped = drop_cve_duplicates(analyzed, known_cves, seen_urls)
@@ -2341,6 +2356,7 @@ def analyze_cycle(
         analyzed,
         unanalyzed,
         analysis_failed,
+        llm_unconfirmed,
         cross_dupes,
         cve_skipped,
         full_dupes,
@@ -2439,14 +2455,12 @@ def process_all_feeds(
         rss_items, seen_urls
     )
 
-    # 3б. Сухая статистика по CVE.
-    cve_total, cve_dupes = cve_stats(fresh, kev_articles)
-
     # 4. Анализ и пост-дедуп.
     (
         analyzed,
         unanalyzed,
         analysis_failed,
+        llm_unconfirmed,
         cross_dupes,
         cve_skipped,
         full_dupes,
@@ -2480,7 +2494,7 @@ def process_all_feeds(
     log.info(
         "[cycle] collected=%d kev=%d rss_new=%d window_dropped=%d "
         "dup_seen=%d dup_cycle=%d analyzed=%d ru_missing=%d "
-        "cve_total=%d cve_dupes=%d story_dupes=%d story_max=%.2f "
+        "llm_unconfirmed=%d story_dupes=%d story_max=%.2f "
         "kev_covered=%d cve_skipped=%d full_dupes=%d partial_dupes=%d "
         "cross_dupes=%d alerts=%d digest=%d messages=%d "
         "delivered=%d seen=%d dry_run=%s",
@@ -2492,8 +2506,7 @@ def process_all_feeds(
         dup_cycle,
         len(analyzed),
         ru_missing,
-        cve_total,
-        cve_dupes,
+        llm_unconfirmed,
         story_dupes,
         story_max,
         kev_covered,

@@ -204,60 +204,37 @@ class CveExtractionTests(unittest.TestCase):
         self.assertEqual(app.extract_cves("CVE-2026-1"), set())
 
 
-class CveStatsTests(unittest.TestCase):
-    def setUp(self):
-        self._original = app._seen_cves
-        app._seen_cves = set()
-
-    def tearDown(self):
-        app._seen_cves = self._original
-
-    def test_duplicate_inside_pool(self):
-        items = [
-            {"title": "A CVE-2026-1111", "summary": "", "link": ""},
-            {"title": "B CVE-2026-1111", "summary": "", "link": ""},
-            {"title": "C", "summary": "", "link": ""},
-        ]
-
-        self.assertEqual(app.cve_stats(items, []), (1, 1))
-
-    def test_kev_seeds_known_cves(self):
-        kev = [{"cve_id": "CVE-2026-2222"}]
-        items = [{"title": "x", "summary": "CVE-2026-2222", "link": ""}]
-
-        self.assertEqual(app.cve_stats(items, kev), (1, 1))
-
-    def test_remembers_across_calls(self):
-        item = {"title": "CVE-2026-3333", "summary": "", "link": ""}
-
-        self.assertEqual(app.cve_stats([item], []), (1, 0))
-        self.assertEqual(app.cve_stats([item], []), (1, 1))
-
-
 class StoryDedupTests(unittest.TestCase):
     def setUp(self):
         self._original = app._recent_stories
+        self._save_seen = app.save_seen_urls
         app._recent_stories = []
+        app.save_seen_urls = lambda seen: None
 
     def tearDown(self):
         app._recent_stories = self._original
+        app.save_seen_urls = self._save_seen
 
     @staticmethod
     def _item(title, link="https://e.com/1"):
         return {"title": title, "link": link, "summary": ""}
 
+    def _dupes(self, items):
+        _unique, duplicates, score = app.partition_story_duplicates(items)
+        return len(duplicates), score
+
     def test_same_cve_is_duplicate(self):
-        app.story_dupes_stats([self._item("A CVE-2026-1111")])
-        duplicates, score = app.story_dupes_stats([self._item("B CVE-2026-1111")])
+        self._dupes([self._item("A CVE-2026-1111")])
+        duplicates, score = self._dupes([self._item("B CVE-2026-1111")])
 
         self.assertEqual(duplicates, 1)
         self.assertEqual(score, 1.0)
 
     def test_similar_titles_are_duplicate(self):
-        app.story_dupes_stats(
+        self._dupes(
             [self._item("Zyxel GS1900 patch fails to block zero-day exploit")]
         )
-        duplicates, score = app.story_dupes_stats(
+        duplicates, score = self._dupes(
             [self._item("Zyxel GS1900 patch fails to block zero-day exploit in attacks")]
         )
 
@@ -265,8 +242,8 @@ class StoryDedupTests(unittest.TestCase):
         self.assertGreaterEqual(score, app.STORY_SIMILARITY)
 
     def test_same_template_different_vendor_not_duplicate(self):
-        app.story_dupes_stats([self._item("Cisco patch fails to block exploit")])
-        duplicates, score = app.story_dupes_stats(
+        self._dupes([self._item("Cisco patch fails to block exploit")])
+        duplicates, score = self._dupes(
             [self._item("Zyxel patch fails to block exploit")]
         )
 
@@ -274,8 +251,8 @@ class StoryDedupTests(unittest.TestCase):
         self.assertLess(score, app.STORY_SIMILARITY)
 
     def test_different_stories_not_duplicate(self):
-        app.story_dupes_stats([self._item("Apple fixes Safari bug")])
-        duplicates, score = app.story_dupes_stats(
+        self._dupes([self._item("Apple fixes Safari bug")])
+        duplicates, score = self._dupes(
             [self._item("Cisco patches firewall")]
         )
 
@@ -283,10 +260,10 @@ class StoryDedupTests(unittest.TestCase):
         self.assertLess(score, app.STORY_NEAR_MISS)
 
     def test_near_miss_reported_below_threshold(self):
-        app.story_dupes_stats(
+        self._dupes(
             [self._item("Zyxel GS1900 patch fails to block zero-day exploit")]
         )
-        duplicates, score = app.story_dupes_stats(
+        duplicates, score = self._dupes(
             [self._item("Zyxel patches GS1900 zero-day exploit")]
         )
 
@@ -307,7 +284,7 @@ class StoryDedupTests(unittest.TestCase):
         self.assertGreaterEqual(score, app.STORY_NEAR_MISS)
 
     def test_zdi_advisories_not_duplicate(self):
-        app.story_dupes_stats(
+        self._dupes(
             [
                 self._item(
                     "ZDI-26-884: OriginLab Origin Viewer OGWU File Parsing "
@@ -315,7 +292,7 @@ class StoryDedupTests(unittest.TestCase):
                 )
             ]
         )
-        duplicates, score = app.story_dupes_stats(
+        duplicates, score = self._dupes(
             [
                 self._item(
                     "ZDI-26-886: OriginLab Origin Viewer OPJU File Parsing "
@@ -328,22 +305,23 @@ class StoryDedupTests(unittest.TestCase):
         self.assertEqual(score, 0.0)
 
     def test_different_cves_not_duplicate(self):
-        app.story_dupes_stats(
+        self._dupes(
             [self._item("Vendor X patch fixes CVE-2026-1111 in product")]
         )
-        duplicates, score = app.story_dupes_stats(
+        duplicates, score = self._dupes(
             [self._item("Vendor X patch fixes CVE-2026-2222 in product")]
         )
 
         self.assertEqual(duplicates, 0)
         self.assertEqual(score, 0.0)
 
-    def test_kev_covered_by_news(self):
+    def test_kev_covered_suppressed(self):
         kev = [
             {
                 "cve_id": "CVE-2026-19868",
                 "title": "CISA KEV: SonicWall SonicOS SSLVPN ... (CVE-2026-19868)",
                 "link": "https://nvd.nist.gov/vuln/detail/CVE-2026-19868",
+                "key": "https://nvd.nist.gov/vuln/detail/CVE-2026-19868",
             }
         ]
         news = [
@@ -353,8 +331,13 @@ class StoryDedupTests(unittest.TestCase):
                 "link": "https://www.bleepingcomputer.com/news/security/sonicwall/",
             }
         ]
+        seen = app.SeenStore()
 
-        self.assertEqual(app.kev_covered_by_news(kev, news), 1)
+        remaining, suppressed = app.suppress_covered_kev(kev, news, seen)
+
+        self.assertEqual(suppressed, 1)
+        self.assertEqual(remaining, [])
+        self.assertIn(kev[0]["key"], seen)
 
     def test_kev_not_covered(self):
         kev = [{"cve_id": "CVE-2026-19868", "title": "x", "link": "y"}]
@@ -365,8 +348,12 @@ class StoryDedupTests(unittest.TestCase):
                 "link": "https://example.com/1",
             }
         ]
+        seen = app.SeenStore()
 
-        self.assertEqual(app.kev_covered_by_news(kev, news), 0)
+        remaining, suppressed = app.suppress_covered_kev(kev, news, seen)
+
+        self.assertEqual(suppressed, 0)
+        self.assertEqual(remaining, kev)
 
     def test_ttl_expires(self):
         with mock.patch.object(app.time, "time", return_value=1000.0):

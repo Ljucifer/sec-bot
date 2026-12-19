@@ -5,6 +5,7 @@
 
 import json
 import logging
+import time
 import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -130,7 +131,7 @@ class AnalyzeCandidatesTests(unittest.TestCase):
         app.analyze_news = fake_analyze
         app.analyze_batch = lambda client, items, recent=None: None
         try:
-            analyzed, rest, _ = app.analyze_candidates(items, object())
+            analyzed, rest, _, _ = app.analyze_candidates(items, object())
         finally:
             app.analyze_news = original
             app.analyze_batch = original_batch
@@ -818,6 +819,8 @@ class PipelineTests(unittest.TestCase):
 
     def test_full_duplicate_is_skipped_and_marked_seen(self):
         items = [make_item(0), make_item(1)]
+        for item in items:
+            item["title"] += " CVE-2026-9876"
         app.fetch_feed_news = lambda feed_url: (items, len(items))
         app.fetch_kev_articles = lambda seen: []
 
@@ -843,6 +846,55 @@ class PipelineTests(unittest.TestCase):
 
         self.assertIn("<b>Контекст</b> — 1 новость", sent[0])
         self.assertEqual(len(seen), 2)
+
+    def test_seen_before_injection_delivered(self):
+        original_titles = app._recent_titles
+        app._recent_titles = [
+            {
+                "ts": time.time(),
+                "title": "Gardening tips for the spring season",
+                "cves": set(),
+            }
+        ]
+        item = make_item(0)
+        app.fetch_feed_news = lambda feed_url: ([item], 1)
+        app.fetch_kev_articles = lambda seen: []
+
+        def fake_batch(client, chunk, recent=None):
+            return [
+                {
+                    "criticality": 3,
+                    "title_ru": "RU",
+                    "summary_ru": "s",
+                    "details_ru": "d",
+                    "duplicate_of": None,
+                    "overlap": "full",
+                    "cross": True,
+                }
+            ]
+
+        app.analyze_batch = fake_batch
+        sent: list[str] = []
+        app.send_telegram_message = lambda token, chat_id, text: sent.append(text)
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        old_level = app.log.level
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
+        try:
+            seen = app.SeenStore()
+            result = app.process_all_feeds(object(), "t", "c", seen)
+        finally:
+            app.log.removeHandler(handler)
+            app.log.setLevel(old_level)
+            app._recent_titles = original_titles
+
+        self.assertFalse(result.failed)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("News #0", "\n".join(sent))
+        self.assertTrue(any("LLM unconfirmed" in r for r in records))
+        self.assertTrue(any("llm_unconfirmed=1" in r for r in records))
 
     def test_dry_run_keeps_history(self):
         app.DRY_RUN = True
