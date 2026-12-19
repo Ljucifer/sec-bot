@@ -4,6 +4,7 @@
 """
 
 import json
+import logging
 import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -630,6 +631,27 @@ class DedupeCycleTests(unittest.TestCase):
         self.assertEqual(app._recent_stories, [])
 
 
+class CycleResultTests(unittest.TestCase):
+    def test_success(self):
+        self.assertFalse(app.CycleResult().failed)
+
+    def test_failed_messages(self):
+        self.assertTrue(app.CycleResult(failed_messages=1).failed)
+
+    def test_all_analysis_failed(self):
+        self.assertTrue(
+            app.CycleResult(analysis_attempted=2, analysis_failed=2).failed
+        )
+
+    def test_partial_analysis_failure_is_not_failure(self):
+        self.assertFalse(
+            app.CycleResult(analysis_attempted=2, analysis_failed=1).failed
+        )
+
+    def test_no_analysis_is_not_failure(self):
+        self.assertFalse(app.CycleResult().failed)
+
+
 class RunCyclesTests(unittest.TestCase):
     def setUp(self):
         self._process = app.process_all_feeds
@@ -650,6 +672,7 @@ class RunCyclesTests(unittest.TestCase):
 
     def test_failed_cycle_does_not_touch_heartbeat(self):
         calls: list[str] = []
+        sleeps: list[int] = []
 
         def boom(*args):
             raise RuntimeError("boom")
@@ -657,13 +680,16 @@ class RunCyclesTests(unittest.TestCase):
         app.process_all_feeds = boom
         app.touch_heartbeat = lambda: calls.append("heartbeat")
         app.notify_admin = lambda *args: calls.append("notify")
+        app.time.sleep = lambda seconds: sleeps.append(seconds)
 
         app.run_cycles(object(), self._config(), app.SeenStore(), max_cycles=1)
 
         self.assertEqual(calls, [])
+        self.assertEqual(sleeps, [app.FAILURE_RETRY_SECONDS])
 
     def test_two_failures_notify_once(self):
         calls: list[str] = []
+        sleeps: list[int] = []
 
         def boom(*args):
             raise RuntimeError("boom")
@@ -671,20 +697,53 @@ class RunCyclesTests(unittest.TestCase):
         app.process_all_feeds = boom
         app.touch_heartbeat = lambda: calls.append("heartbeat")
         app.notify_admin = lambda *args: calls.append("notify")
+        app.time.sleep = lambda seconds: sleeps.append(seconds)
 
         app.run_cycles(object(), self._config(), app.SeenStore(), max_cycles=2)
 
         self.assertEqual(calls, ["notify"])
+        self.assertEqual(sleeps, [app.FAILURE_RETRY_SECONDS] * 2)
 
     def test_success_touches_heartbeat(self):
         calls: list[str] = []
-        app.process_all_feeds = lambda *args: None
+        sleeps: list[int] = []
+        app.process_all_feeds = lambda *args: app.CycleResult()
         app.touch_heartbeat = lambda: calls.append("heartbeat")
         app.notify_admin = lambda *args: calls.append("notify")
+        app.time.sleep = lambda seconds: sleeps.append(seconds)
 
         app.run_cycles(object(), self._config(), app.SeenStore(), max_cycles=1)
 
         self.assertEqual(calls, ["heartbeat"])
+        self.assertEqual(sleeps, [app.CHECK_INTERVAL_SECONDS])
+
+    def test_failed_send_marks_cycle_failed(self):
+        calls: list[str] = []
+        sleeps: list[int] = []
+        app.process_all_feeds = lambda *args: app.CycleResult(failed_messages=1)
+        app.touch_heartbeat = lambda: calls.append("heartbeat")
+        app.notify_admin = lambda *args: calls.append("notify")
+        app.time.sleep = lambda seconds: sleeps.append(seconds)
+
+        app.run_cycles(object(), self._config(), app.SeenStore(), max_cycles=1)
+
+        self.assertEqual(calls, [])
+        self.assertEqual(sleeps, [app.FAILURE_RETRY_SECONDS])
+
+    def test_all_analysis_failed_marks_cycle_failed(self):
+        calls: list[str] = []
+        sleeps: list[int] = []
+        app.process_all_feeds = lambda *args: app.CycleResult(
+            analysis_attempted=2, analysis_failed=2
+        )
+        app.touch_heartbeat = lambda: calls.append("heartbeat")
+        app.notify_admin = lambda *args: calls.append("notify")
+        app.time.sleep = lambda seconds: sleeps.append(seconds)
+
+        app.run_cycles(object(), self._config(), app.SeenStore(), max_cycles=1)
+
+        self.assertEqual(calls, [])
+        self.assertEqual(sleeps, [app.FAILURE_RETRY_SECONDS])
 
 
 class PipelineTests(unittest.TestCase):
@@ -778,6 +837,57 @@ class PipelineTests(unittest.TestCase):
 
         self.assertEqual(sent, [])
         self.assertEqual(seen, set())
+
+    def test_all_analysis_failures_delivered_without_analysis(self):
+        items = [make_item(0), make_item(1)]
+        app.fetch_feed_news = lambda feed_url: (items, len(items))
+        app.fetch_kev_articles = lambda seen: []
+
+        def failing_batch(client, chunk, recent=None):
+            raise RuntimeError("llm down")
+
+        def failing_news(client, title, summary):
+            raise RuntimeError("llm down")
+
+        app.analyze_batch = failing_batch
+        app.analyze_news = failing_news
+        sent: list[str] = []
+        app.send_telegram_message = lambda token, chat_id, text: sent.append(text)
+
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        app.log.addHandler(handler)
+        try:
+            seen = app.SeenStore()
+            result = app.process_all_feeds(object(), "t", "c", seen)
+        finally:
+            app.log.removeHandler(handler)
+
+        self.assertEqual(result.analysis_attempted, 2)
+        self.assertEqual(result.analysis_failed, 2)
+        self.assertTrue(result.failed)
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(sent)
+        self.assertFalse(any("accounting mismatch" in r for r in records))
+
+    def test_failed_send_reported_in_result(self):
+        items = [make_item(0)]
+        app.fetch_feed_news = lambda feed_url: (items, len(items))
+        app.fetch_kev_articles = lambda seen: []
+        app.analyze_news = lambda client, title, summary: "[Критичность: 3] Суть: т."
+
+        def failing_send(*args):
+            raise RuntimeError("telegram down")
+
+        app.send_telegram_message = failing_send
+        seen = app.SeenStore()
+
+        result = app.process_all_feeds(object(), "t", "c", seen)
+
+        self.assertEqual(result.failed_messages, 1)
+        self.assertTrue(result.failed)
+        self.assertEqual(len(seen), 0)
 
     def test_digest_uses_title_ru(self):
         app.fetch_feed_news = lambda feed_url: ([make_item(1)], 1)

@@ -270,6 +270,50 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         self.assertEqual(len(analyzed), 1)
         self.assertEqual(calls, ["News #0"])
 
+    def test_failed_analysis_goes_to_unanalyzed(self):
+        items = [make_item(0), make_item(1)]
+
+        def failing_batch(client, chunk, recent=None):
+            raise RuntimeError("llm down")
+
+        def failing_news(client, title, summary):
+            raise RuntimeError("llm down")
+
+        original_batch = app.analyze_batch
+        original_news = app.analyze_news
+        app.analyze_batch = failing_batch
+        app.analyze_news = failing_news
+        try:
+            analyzed, unanalyzed = app.analyze_candidates(items, object())
+        finally:
+            app.analyze_batch = original_batch
+            app.analyze_news = original_news
+
+        self.assertEqual(analyzed, [])
+        self.assertEqual(len(unanalyzed), 2)
+
+    def test_failed_analysis_over_budget_order(self):
+        items = [make_item(index) for index in range(25)]
+
+        def failing_batch(client, chunk, recent=None):
+            raise RuntimeError("llm down")
+
+        def failing_news(client, title, summary):
+            raise RuntimeError("llm down")
+
+        original_batch = app.analyze_batch
+        original_news = app.analyze_news
+        app.analyze_batch = failing_batch
+        app.analyze_news = failing_news
+        try:
+            analyzed, unanalyzed = app.analyze_candidates(items, object())
+        finally:
+            app.analyze_batch = original_batch
+            app.analyze_news = original_news
+
+        self.assertEqual(analyzed, [])
+        self.assertEqual(len(unanalyzed), 25)
+
     def test_cross_duplicate_flag_stored(self):
         items = [make_item(0)]
 

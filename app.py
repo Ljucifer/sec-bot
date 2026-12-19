@@ -25,6 +25,7 @@ import re
 import sys
 import time
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -161,6 +162,28 @@ _recent_stories: list[dict] = []
 
 # Интервал между проверками: 6 часов.
 CHECK_INTERVAL_SECONDS = 6 * 60 * 60
+# После неуспешного цикла повторяем чаще, чтобы не ждать 6 часов.
+FAILURE_RETRY_SECONDS = 30 * 60
+
+
+@dataclass(frozen=True)
+class CycleResult:
+    """Итог одного цикла: ошибки доставки и анализа."""
+
+    failed_messages: int = 0
+    analysis_attempted: int = 0
+    analysis_failed: int = 0
+
+    @property
+    def analysis_succeeded(self) -> int:
+        return self.analysis_attempted - self.analysis_failed
+
+    @property
+    def failed(self) -> bool:
+        return self.failed_messages > 0 or (
+            self.analysis_attempted > 0 and self.analysis_succeeded == 0
+        )
+
 
 # Таймаут HTTP-запросов (секунды).
 HTTP_TIMEOUT = 20
@@ -1361,7 +1384,12 @@ def truncate_escaped_html(text: str, limit: int, at_word: bool = False) -> str:
 
 def safe_link(link: str) -> str:
     """Возвращает ссылку, только если её схема — http или https."""
-    return link if urlparse(link).scheme in {"http", "https"} else ""
+    try:
+        scheme = urlparse(link).scheme
+    except ValueError:
+        # Битый IPv6/host в URL — лучше потерять ссылку, чем сообщение.
+        return ""
+    return link if scheme in {"http", "https"} else ""
 
 
 def _href(link: str, text_html: str) -> str:
@@ -1616,6 +1644,9 @@ def send_telegram_message(
 
 def notify_admin(token: str, chat_id: str, text: str) -> None:
     """Короткое служебное уведомление в Telegram; ошибки только логируются."""
+    if DRY_RUN:
+        log.info("[DRY_RUN] уведомление админу: %s", text)
+        return
     try:
         send_telegram_message(token, chat_id, text, parse_mode=None)
     except Exception as exc:  # noqa: BLE001 — уведомление не должно ронять цикл
@@ -1678,6 +1709,7 @@ def analyze_candidates(
     ordered = sorted(items, key=lambda it: it.get("published") or "", reverse=True)
     budget = ordered[:ANALYZE_PER_CYCLE]
     analyzed: list[dict] = []
+    unanalyzed: list[dict] = []
     recent = recent_titles_snapshot()
     if recent:
         log.info("[dedup] context: %d recent titles", len(recent))
@@ -1704,6 +1736,8 @@ def analyze_candidates(
                 analysis = _analyze_single(client, item)
 
             if analysis is None:
+                # Не теряем новость: уйдёт в дайджест без разбора.
+                unanalyzed.append(dict(item))
                 continue
 
             duplicate_of = entry["duplicate_of"] if entry else None
@@ -1755,8 +1789,8 @@ def analyze_candidates(
                 }
             )
 
-    rest = [dict(item) for item in ordered[ANALYZE_PER_CYCLE:]]
-    return analyzed, rest
+    unanalyzed.extend(dict(item) for item in ordered[ANALYZE_PER_CYCLE:])
+    return analyzed, unanalyzed
 
 
 def _pick_full_duplicate(group: list[dict]) -> dict:
@@ -2362,11 +2396,11 @@ def process_all_feeds(
     token: str,
     chat_id: str,
     seen_urls: SeenStore,
-) -> None:
+) -> CycleResult:
     """Один проход: сбор → дедуп → анализ → доставка пачками.
 
     Ссылки попадают в `seen_urls` только после успешной отправки
-    сообщения, в котором они были.
+    сообщения, в котором они были. Возвращает итог цикла для run_cycles.
     """
     # 1. Сбор источников: RSS + CISA KEV.
     rss_items, kev_articles, window_dropped = collect_sources(seen_urls)
@@ -2412,6 +2446,11 @@ def process_all_feeds(
     accounted = alerts_in_messages + digest_accounted + len(kev_articles)
     expected = len(analyzed) + len(unanalyzed) + len(kev_articles)
 
+    over_budget = max(0, len(fresh) - ANALYZE_PER_CYCLE)
+    analysis_attempted = min(len(fresh), ANALYZE_PER_CYCLE)
+    analysis_failed = max(0, len(unanalyzed) - over_budget)
+    failed_messages = len(batches) - sent_messages
+
     ru_missing = sum(1 for item in analyzed if not item.get("title_ru"))
 
     log.info(
@@ -2453,6 +2492,12 @@ def process_all_feeds(
             accounted,
         )
 
+    return CycleResult(
+        failed_messages=failed_messages,
+        analysis_attempted=analysis_attempted,
+        analysis_failed=analysis_failed,
+    )
+
 
 def run_cycles(
     client: OpenAI,
@@ -2473,16 +2518,30 @@ def run_cycles(
 
     while max_cycles is None or cycles < max_cycles:
         cycles += 1
+        failed = False
         try:
-            process_all_feeds(
+            result = process_all_feeds(
                 client,
                 config["TELEGRAM_TOKEN"],
                 config["TELEGRAM_CHAT_ID"],
                 seen_urls,
             )
         except Exception:  # noqa: BLE001 — скрипт не должен падать
-            consecutive_failures += 1
+            failed = True
             log.exception("Сбой цикла проверки, продолжаю работу")
+        else:
+            failed = result.failed
+            if failed:
+                log.error(
+                    "Цикл завершился с ошибками: failed_messages=%d, "
+                    "analysis=%d/%d",
+                    result.failed_messages,
+                    result.analysis_succeeded,
+                    result.analysis_attempted,
+                )
+
+        if failed:
+            consecutive_failures += 1
             if consecutive_failures == notify_at:
                 notify_admin(
                     config["TELEGRAM_TOKEN"],
@@ -2493,13 +2552,15 @@ def run_cycles(
                     "подряд завершились ошибкой. Проверьте логи.",
                 )
                 notify_at += 4
+            sleep_for = FAILURE_RETRY_SECONDS
         else:
             consecutive_failures = 0
             notify_at = 2
             touch_heartbeat()
+            sleep_for = CHECK_INTERVAL_SECONDS
 
-        log.info("Сплю %d ч до следующей проверки", CHECK_INTERVAL_SECONDS // 3600)
-        time.sleep(CHECK_INTERVAL_SECONDS)
+        log.info("Сплю %d мин до следующей проверки", sleep_for // 60)
+        time.sleep(sleep_for)
 
 
 def main() -> None:

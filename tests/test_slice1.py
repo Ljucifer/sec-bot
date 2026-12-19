@@ -474,6 +474,37 @@ class SafeLinkTests(unittest.TestCase):
         self.assertNotIn("javascript", text)
         self.assertNotIn("<a href", text)
 
+    def test_malformed_url_does_not_raise(self):
+        link = "http://[abc"
+
+        self.assertEqual(app.safe_link(link), "")
+        self.assertNotIn(
+            "<a href",
+            app.build_alert_block("T", link, "[Критичность: 5] Суть: x"),
+        )
+        self.assertNotIn("<a href", app.build_digest_line("T", link))
+        self.assertNotIn(
+            "<a href",
+            app.build_kev_line(
+                {"cve_id": "CVE-2026-1111", "name": "X", "link": link}
+            ),
+        )
+        items = [
+            {
+                "title": f"ZDI-26-{index}: (0Day) Meta FAIRChem utils X",
+                "link": link,
+                "summary": "",
+                "published": "2026-11-11T00:00:00+00:00",
+                "criticality": 4,
+                "analysis": "x",
+                "title_ru": "y",
+            }
+            for index in (1, 2, 3)
+        ]
+        block = app.group_zdi_items(items)[0]
+
+        self.assertNotIn("<a href", app.render_digest(block))
+
     def test_valid_https_link_kept(self):
         block = app.build_alert_block(
             "Title", "https://example.com/a", "[Критичность: 5] Суть: x"
@@ -508,6 +539,22 @@ class NotifyAdminTests(unittest.TestCase):
         app.send_telegram_message = boom
 
         app.notify_admin("t", "c", "msg")
+
+    def test_notify_dry_run_only_logs(self):
+        original_dry = app.DRY_RUN
+        calls: list[tuple] = []
+
+        def fake_send(*args, **kwargs):
+            calls.append(args)
+
+        app.DRY_RUN = True
+        app.send_telegram_message = fake_send
+        try:
+            app.notify_admin("t", "c", "msg")
+        finally:
+            app.DRY_RUN = original_dry
+
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":
