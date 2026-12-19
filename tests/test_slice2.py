@@ -5,6 +5,7 @@
 
 import json
 import unittest
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import app
@@ -303,6 +304,32 @@ class DeliverBatchesTests(unittest.TestCase):
         self.assertEqual(seen, set())
         self.assertEqual((messages, delivered), (1, 0))
 
+    def test_400_parse_fallback_still_marks_seen(self):
+        original_post = app.requests.post
+        calls: list[dict] = []
+
+        def fake_post(url, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return SimpleNamespace(
+                    ok=False,
+                    status_code=400,
+                    text="Bad Request: can't parse entities",
+                )
+            return SimpleNamespace(ok=True, status_code=200, text="")
+
+        app.requests.post = fake_post
+        try:
+            seen: set[str] = set()
+            messages, delivered = app.deliver_batches(
+                [("x", [{"key": "k1"}])], "t", "c", seen
+            )
+        finally:
+            app.requests.post = original_post
+
+        self.assertEqual((messages, delivered), (1, 1))
+        self.assertEqual(seen, {"k1"})
+
     def test_sent_titles_remembered(self):
         app.send_telegram_message = lambda *args: None
 
@@ -410,6 +437,50 @@ class DeliverBatchesTests(unittest.TestCase):
         )
 
         self.assertEqual(app.recent_titles_snapshot(), [])
+
+
+class FetchKevTests(unittest.TestCase):
+    def setUp(self):
+        self._get = app.requests.get
+
+        yesterday = datetime.now(UTC) - timedelta(days=1)
+        payload = {
+            "vulnerabilities": [
+                {
+                    "cveID": "CVE-2026-1111",
+                    "vulnerabilityName": "Test vulnerability",
+                    "shortDescription": "desc",
+                    "requiredAction": "patch",
+                    "dateAdded": yesterday.strftime("%Y-%m-%d"),
+                }
+            ]
+        }
+
+        class FakeResponse:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return payload
+
+        app.requests.get = lambda *args, **kwargs: FakeResponse()
+
+    def tearDown(self):
+        app.requests.get = self._get
+
+    def test_kev_returned_again_after_failed_delivery(self):
+        seen = app.SeenStore()
+
+        first = app.fetch_kev_articles(seen)
+        self.assertEqual(len(first), 1)
+
+        # Доставка не удалась: ссылка в seen_urls не попала.
+        second = app.fetch_kev_articles(seen)
+        self.assertEqual(len(second), 1)
+
+        # После успешной доставки запись больше не возвращается.
+        seen.add(first[0]["key"])
+        self.assertEqual(app.fetch_kev_articles(seen), [])
 
 
 class CollectSourcesTests(unittest.TestCase):
@@ -557,6 +628,63 @@ class DedupeCycleTests(unittest.TestCase):
         self.assertIn("https://b", seen)
         # Истории не запоминаются до успешной доставки.
         self.assertEqual(app._recent_stories, [])
+
+
+class RunCyclesTests(unittest.TestCase):
+    def setUp(self):
+        self._process = app.process_all_feeds
+        self._heartbeat = app.touch_heartbeat
+        self._notify = app.notify_admin
+        self._sleep = app.time.sleep
+        app.time.sleep = lambda seconds: None
+
+    def tearDown(self):
+        app.process_all_feeds = self._process
+        app.touch_heartbeat = self._heartbeat
+        app.notify_admin = self._notify
+        app.time.sleep = self._sleep
+
+    @staticmethod
+    def _config():
+        return {"TELEGRAM_TOKEN": "t", "TELEGRAM_CHAT_ID": "c"}
+
+    def test_failed_cycle_does_not_touch_heartbeat(self):
+        calls: list[str] = []
+
+        def boom(*args):
+            raise RuntimeError("boom")
+
+        app.process_all_feeds = boom
+        app.touch_heartbeat = lambda: calls.append("heartbeat")
+        app.notify_admin = lambda *args: calls.append("notify")
+
+        app.run_cycles(object(), self._config(), app.SeenStore(), max_cycles=1)
+
+        self.assertEqual(calls, [])
+
+    def test_two_failures_notify_once(self):
+        calls: list[str] = []
+
+        def boom(*args):
+            raise RuntimeError("boom")
+
+        app.process_all_feeds = boom
+        app.touch_heartbeat = lambda: calls.append("heartbeat")
+        app.notify_admin = lambda *args: calls.append("notify")
+
+        app.run_cycles(object(), self._config(), app.SeenStore(), max_cycles=2)
+
+        self.assertEqual(calls, ["notify"])
+
+    def test_success_touches_heartbeat(self):
+        calls: list[str] = []
+        app.process_all_feeds = lambda *args: None
+        app.touch_heartbeat = lambda: calls.append("heartbeat")
+        app.notify_admin = lambda *args: calls.append("notify")
+
+        app.run_cycles(object(), self._config(), app.SeenStore(), max_cycles=1)
+
+        self.assertEqual(calls, ["heartbeat"])
 
 
 class PipelineTests(unittest.TestCase):

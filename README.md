@@ -158,6 +158,7 @@ docker compose restart              # просто новый проход, бе
 | `DEEPSEEK_API_KEY` | да | ключ DeepSeek, `https://api.deepseek.com` |
 | `TELEGRAM_TOKEN` | да | токен бота от `@BotFather` |
 | `TELEGRAM_CHAT_ID` | да | ID чата/канала, куда писать (число, у каналов с `-100…`) |
+| `TELEGRAM_ADMIN_CHAT_ID` | нет | куда слать служебные уведомления о сбоях; по умолчанию тот же чат |
 
 Пример `.env`:
 
@@ -442,9 +443,11 @@ docker compose up -d --force-recreate   # вернуть обычный режи
 
 ## Healthcheck
 
-Бот пишет `/tmp/heartbeat` в конце каждого цикла, а `HEALTHCHECK` в Dockerfile
-считает контейнер `healthy`, если метка обновлялась менее 8 часов назад
-(6 ч сна плюс запас на длинный цикл).
+Бот пишет `/tmp/heartbeat` после **успешного** цикла, а `HEALTHCHECK` в
+Dockerfile считает контейнер `healthy`, если метка обновлялась менее 8 часов
+назад (6 ч сна плюс запас на длинный цикл). Если цикл упал, метка не
+обновляется; после двух падений подряд бот отправляет служебное
+уведомление в чат (или в `TELEGRAM_ADMIN_CHAT_ID`).
 
 ```bash
 docker compose ps       # STATUS: Up 5 minutes (healthy)

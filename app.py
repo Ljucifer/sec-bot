@@ -134,11 +134,6 @@ KEV_LIMIT = 10
 # Окно свежести KEV: не тащим всю историю базы (1766 записей) в лог.
 KEV_WINDOW_DAYS = 7
 
-# Ссылки KEV, уже показанные в логе в этом процессе. Пока KEV-статьи не
-# отправляются, они не попадают в seen_urls, и без этой памяти один и тот
-# же топ логировался бы каждые 6 часов.
-_reported_kev: set[str] = set()
-
 # Заголовки за последние 24 ч для межциклового контекста батч-анализа.
 RECENT_TITLES_TTL = 24 * 60 * 60
 RECENT_TITLES_LIMIT = 60
@@ -405,6 +400,10 @@ def load_config() -> dict[str, str]:
         raise RuntimeError(
             "Не заданы переменные окружения: " + ", ".join(missing)
         )
+
+    admin_chat = os.getenv("TELEGRAM_ADMIN_CHAT_ID", "").strip()
+    if admin_chat:
+        config["TELEGRAM_ADMIN_CHAT_ID"] = admin_chat
 
     return config
 
@@ -1112,7 +1111,7 @@ def fetch_kev_articles(seen_urls: SeenStore, limit: int = KEV_LIMIT) -> list[dic
             break
 
         link = f"https://nvd.nist.gov/vuln/detail/{cve_id}"
-        if link in seen_urls or link in _reported_kev:
+        if link in seen_urls:
             continue
 
         name = str(vuln.get("vulnerabilityName") or "Неизвестная уязвимость")
@@ -1136,7 +1135,6 @@ def fetch_kev_articles(seen_urls: SeenStore, limit: int = KEV_LIMIT) -> list[dic
             break
 
     if articles:
-        _reported_kev.update(article["link"] for article in articles)
         log.info("[KEV] Found %d new exploits", len(articles))
 
     return articles
@@ -1361,14 +1359,23 @@ def truncate_escaped_html(text: str, limit: int, at_word: bool = False) -> str:
     return cut.rstrip() + "…"
 
 
+def safe_link(link: str) -> str:
+    """Возвращает ссылку, только если её схема — http или https."""
+    return link if urlparse(link).scheme in {"http", "https"} else ""
+
+
+def _href(link: str, text_html: str) -> str:
+    """HTML-ссылка с безопасной схемой; при плохой схеме — просто текст."""
+    safe = safe_link(link)
+    if not safe:
+        return text_html
+    return f'<a href="{html.escape(safe, quote=True)}">{text_html}</a>'
+
+
 def build_alert_block(title: str, link: str, analysis: str) -> str:
     """Блок алерта: заголовок-ссылка + разбор LLM с жирными подписями."""
     safe_title = html.escape(title[:MAX_TITLE_LENGTH])
-
-    if link:
-        title_line = f'<b><a href="{html.escape(link, quote=True)}">{safe_title}</a></b>'
-    else:
-        title_line = f"<b>{safe_title}</b>"
+    title_line = f"<b>{_href(link, safe_title)}</b>"
 
     # Защита от вызывающего кода: если TITLE_RU не вырезали раньше — вырезаем.
     _, analysis = extract_title_ru(analysis)
@@ -1400,11 +1407,7 @@ def build_digest_line(
     (не влезла в лимит LLM), • — остальное.
     """
     safe_title = html.escape(title[:MAX_TITLE_LENGTH])
-
-    if link:
-        title_html = f'<a href="{html.escape(link, quote=True)}">{safe_title}</a>'
-    else:
-        title_html = safe_title
+    title_html = _href(link, safe_title)
 
     if not analyzed:
         prefix = "• "
@@ -1569,18 +1572,25 @@ def _telegram_post(url: str, payload: dict, token: str):
             raise RuntimeError(mask_secret(str(retry_exc), token)) from retry_exc
 
 
-def send_telegram_message(token: str, chat_id: str, text: str) -> None:
+def send_telegram_message(
+    token: str,
+    chat_id: str,
+    text: str,
+    parse_mode: str | None = "HTML",
+) -> None:
     """Отправляет сообщение в Telegram Bot API (sendMessage).
 
     Сетевые ошибки повторяются один раз; на 429 ждём retry_after.
+    parse_mode=None — отправить простой текст без разметки.
     """
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
+    payload: dict[str, object] = {
         "chat_id": chat_id,
         "text": text,
-        "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
 
     response = _telegram_post(url, payload, token)
 
@@ -1588,12 +1598,28 @@ def send_telegram_message(token: str, chat_id: str, text: str) -> None:
         time.sleep(telegram_retry_after(response))
         response = _telegram_post(url, payload, token)
 
+    if response.status_code == 400 and "parse" in response.text.lower():
+        # Битый HTML после обрезки: не даём сообщению застрять на сутки.
+        log.warning("Telegram не разобрал HTML, отправляю сообщение текстом")
+        plain_payload = dict(payload)
+        plain_payload.pop("parse_mode", None)
+        plain_payload["text"] = html.unescape(HTML_TAG_RE.sub("", text))
+        response = _telegram_post(url, plain_payload, token)
+
     if not response.ok:
         # Тело ответа Telegram содержит описание ошибки — полезно в логах.
         raise RuntimeError(
             f"Telegram API вернул {response.status_code}: "
             f"{mask_secret(response.text[:500], token)}"
         )
+
+
+def notify_admin(token: str, chat_id: str, text: str) -> None:
+    """Короткое служебное уведомление в Telegram; ошибки только логируются."""
+    try:
+        send_telegram_message(token, chat_id, text, parse_mode=None)
+    except Exception as exc:  # noqa: BLE001 — уведомление не должно ронять цикл
+        log.warning("Не удалось отправить уведомление: %s", exc)
 
 
 def dedupe_items(
@@ -1894,9 +1920,9 @@ def build_kev_line(article: dict) -> str:
         KEV_NAME_LIMIT,
         at_word=True,
     )
-    link = html.escape(str(article.get("link") or ""), quote=True)
+    link = str(article.get("link") or "")
 
-    line = f'• 🆕 <a href="{link}">{cve_id} ({name})</a>'
+    line = f"• 🆕 {_href(link, f'{cve_id} ({name})')}"
 
     title_ru = _clean_translation(str(article.get("title_ru") or ""))
     if title_ru:
@@ -1970,8 +1996,10 @@ def _render_zdi_group(item: dict) -> str:
     """Компактный блок для пачки однотипных ZDI-адвизори."""
     product = html.escape(str(item.get("product") or "ZDI"))
     links = " · ".join(
-        f'<a href="{html.escape(str(child.get("link") or ""), quote=True)}">'
-        f'{html.escape(str(child.get("title") or "ZDI").split(":")[0].strip())}</a>'
+        _href(
+            str(child.get("link") or ""),
+            html.escape(str(child.get("title") or "ZDI").split(":")[0].strip()),
+        )
         for child in item["items"]
     )
     marker = "⚠️ " if (item.get("criticality") or 0) >= 4 else ""
@@ -2426,6 +2454,54 @@ def process_all_feeds(
         )
 
 
+def run_cycles(
+    client: OpenAI,
+    config: dict[str, str],
+    seen_urls: SeenStore,
+    *,
+    max_cycles: int | None = None,
+) -> None:
+    """Цикл проверок с heartbeat только после успешного прохода.
+
+    max_cycles используется в тестах; в рабочем режиме — None (бесконечно).
+    После двух подряд упавших циклов админу уходит уведомление, дальше —
+    не чаще одного раза в 4 цикла.
+    """
+    consecutive_failures = 0
+    notify_at = 2
+    cycles = 0
+
+    while max_cycles is None or cycles < max_cycles:
+        cycles += 1
+        try:
+            process_all_feeds(
+                client,
+                config["TELEGRAM_TOKEN"],
+                config["TELEGRAM_CHAT_ID"],
+                seen_urls,
+            )
+        except Exception:  # noqa: BLE001 — скрипт не должен падать
+            consecutive_failures += 1
+            log.exception("Сбой цикла проверки, продолжаю работу")
+            if consecutive_failures == notify_at:
+                notify_admin(
+                    config["TELEGRAM_TOKEN"],
+                    config.get("TELEGRAM_ADMIN_CHAT_ID")
+                    or config["TELEGRAM_CHAT_ID"],
+                    f"sec-bot: {consecutive_failures} "
+                    f"{plural(consecutive_failures, 'цикл', 'цикла', 'циклов')} "
+                    "подряд завершились ошибкой. Проверьте логи.",
+                )
+                notify_at += 4
+        else:
+            consecutive_failures = 0
+            notify_at = 2
+            touch_heartbeat()
+
+        log.info("Сплю %d ч до следующей проверки", CHECK_INTERVAL_SECONDS // 3600)
+        time.sleep(CHECK_INTERVAL_SECONDS)
+
+
 def main() -> None:
     """Точка входа: настройка логов, клиента и бесконечный цикл."""
     logging.basicConfig(
@@ -2476,21 +2552,7 @@ def main() -> None:
     )
 
     try:
-        while True:
-            try:
-                process_all_feeds(
-                    client,
-                    config["TELEGRAM_TOKEN"],
-                    config["TELEGRAM_CHAT_ID"],
-                    seen_urls,
-                )
-            except Exception:  # noqa: BLE001 — скрипт не должен падать
-                log.exception("Сбой цикла проверки, продолжаю работу")
-            finally:
-                touch_heartbeat()
-
-            log.info("Сплю %d ч до следующей проверки", CHECK_INTERVAL_SECONDS // 3600)
-            time.sleep(CHECK_INTERVAL_SECONDS)
+        run_cycles(client, config, seen_urls)
     except KeyboardInterrupt:
         log.info("Остановка по Ctrl+C. Выход.")
 

@@ -404,6 +404,111 @@ class TelegramRetryTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             app.send_telegram_message("token", "chat", "text")
 
+    def test_400_parse_error_falls_back_to_plain_text(self):
+        calls: list[dict] = []
+
+        def fake_post(url, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return SimpleNamespace(
+                    ok=False,
+                    status_code=400,
+                    text="Bad Request: can't parse entities",
+                )
+            return SimpleNamespace(ok=True, status_code=200, text="")
+
+        app.requests.post = fake_post
+
+        app.send_telegram_message("token", "chat", "<b>hello</b>")
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn("parse_mode", calls[0]["json"])
+        self.assertNotIn("parse_mode", calls[1]["json"])
+        self.assertNotIn("<b>", calls[1]["json"]["text"])
+
+
+class SafeLinkTests(unittest.TestCase):
+    def test_alert_blocks_javascript_link(self):
+        block = app.build_alert_block(
+            "Title", "javascript:alert(1)", "[Критичность: 5] Суть: x"
+        )
+
+        self.assertNotIn("javascript", block)
+        self.assertNotIn("<a href", block)
+
+    def test_digest_blocks_javascript_link(self):
+        line = app.build_digest_line("Title", "javascript:alert(1)", criticality=3)
+
+        self.assertNotIn("javascript", line)
+        self.assertNotIn("<a href", line)
+
+    def test_kev_blocks_javascript_link(self):
+        line = app.build_kev_line(
+            {
+                "cve_id": "CVE-2026-1111",
+                "name": "X",
+                "link": "javascript:alert(1)",
+            }
+        )
+
+        self.assertNotIn("javascript", line)
+        self.assertNotIn("<a href", line)
+
+    def test_zdi_group_blocks_javascript_link(self):
+        items = [
+            {
+                "title": f"ZDI-26-{index}: (0Day) Meta FAIRChem utils X",
+                "link": "javascript:alert(1)",
+                "summary": "",
+                "published": "2026-11-11T00:00:00+00:00",
+                "criticality": 4,
+                "analysis": "x",
+                "title_ru": "y",
+            }
+            for index in (1, 2, 3)
+        ]
+        block = app.group_zdi_items(items)[0]
+
+        text = app.render_digest(block)
+
+        self.assertNotIn("javascript", text)
+        self.assertNotIn("<a href", text)
+
+    def test_valid_https_link_kept(self):
+        block = app.build_alert_block(
+            "Title", "https://example.com/a", "[Критичность: 5] Суть: x"
+        )
+
+        self.assertIn('href="https://example.com/a"', block)
+
+
+class NotifyAdminTests(unittest.TestCase):
+    def setUp(self):
+        self._send = app.send_telegram_message
+
+    def tearDown(self):
+        app.send_telegram_message = self._send
+
+    def test_notify_uses_plain_text(self):
+        calls: list[str | None] = []
+
+        def fake_send(token, chat_id, text, parse_mode="HTML"):
+            calls.append(parse_mode)
+
+        app.send_telegram_message = fake_send
+
+        app.notify_admin("t", "c", "msg")
+
+        self.assertEqual(calls, [None])
+
+    def test_notify_swallows_errors(self):
+        def boom(*args, **kwargs):
+            raise RuntimeError("down")
+
+        app.send_telegram_message = boom
+
+        app.notify_admin("t", "c", "msg")
+
 
 if __name__ == "__main__":
     unittest.main()
