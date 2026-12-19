@@ -149,10 +149,6 @@ STORY_TTL_SECONDS = 48 * 60 * 60
 STORY_SIMILARITY = 0.85
 # Ниже порога, но выше этого значения — логируем «почти совпадение» для калибровки.
 STORY_NEAR_MISS = 0.4
-# Порог Jaccard для подтверждения дубля, предложенного LLM.
-# Исторические подтверждённые пары: минимум 0.125 (DOJ), 1Password — 0.333,
-# PHP — 0.235, Acronis — 0.267. 0.10 ловит все; CVE-конфликт отсекается отдельно.
-LLM_CONFIRM_SIMILARITY = 0.10
 STORY_STOPWORDS = frozenset(
     {
         "the", "and", "for", "with", "from", "that", "says", "after",
@@ -163,6 +159,94 @@ STORY_STOPWORDS = frozenset(
         "been", "being", "they", "them",
     }
 )
+# Общая лексика ИБ-заголовков (по частоте в заголовках из логов). Вендоры,
+# продукты и платформы (Microsoft, Cisco, PHP, Acronis, 1Password…) сюда
+# намеренно не входят — они остаются отличительными признаками события.
+GENERIC_TITLE_WORDS = frozenset(
+    {
+        # Уязвимости и эксплуатация
+        "vulnerability", "vulnerabilities", "vulnerable",
+        "flaw", "flaws", "bug", "bugs", "issue", "issues",
+        "critical", "severity", "severe", "max", "maximum", "high",
+        "exploit", "exploits", "exploited", "exploiting", "exploitation",
+        "actively", "active", "zero", "day", "days", "rce", "remote",
+        "code", "execution", "cvss", "score", "wild", "cve", "cves", "poc",
+        # Атаки, инциденты, утечки
+        "hack", "hacks", "hacked", "hacker", "hackers", "hacking",
+        "attack", "attacks", "attacked", "attacker", "attackers",
+        "cyberattack", "cyberattacks", "breach", "breaches", "breached",
+        "data", "leak", "leaks", "leaked", "stolen", "steal", "steals",
+        "stole", "theft", "ransomware", "malware", "phishing", "scam",
+        "scams", "campaign", "campaigns", "target", "targets", "targeted",
+        "targeting", "threat", "threats", "actor", "actors", "botnet",
+        "botnets", "ddos", "disruption", "disruptions", "disrupts",
+        "disrupting", "disrupted", "outage", "outages", "incident",
+        "incidents", "compromise", "compromised", "compromises",
+        "compromising", "wiper", "wipers", "stealer", "stealers",
+        "infostealer", "infostealers", "exfiltrate", "exfiltrated",
+        "exfiltration", "malicious", "unauthorized", "hijack", "hijacks",
+        "hijacked", "hijacking",
+        # Люди, компании, объёмы, данные
+        "customer", "customers", "user", "users", "company", "companies",
+        "firm", "firms", "business", "businesses", "organization",
+        "organizations", "giant", "giants", "million", "millions", "billion",
+        "billions", "thousand", "thousands", "individual", "individuals",
+        "people", "person", "record", "records", "affected", "affects",
+        "affect", "affecting", "impact", "impacts", "impacted", "employee",
+        "employees", "percent", "credentials", "password", "passwords",
+        "email", "emails", "address", "addresses", "name", "names",
+        "information", "management", "operations",
+        # Патчи и обновления
+        "patch", "patches", "patched", "patching", "fix", "fixes", "fixed",
+        "fixing", "release", "releases", "released", "update", "updates",
+        "updated", "updating", "unpatched",
+        # Сообщения, публикации, расследования
+        "warn", "warns", "warned", "warning", "warnings", "flag", "flags",
+        "flagged", "disclose", "discloses", "disclosed", "disclosure",
+        "disclosures", "confirm", "confirms", "confirmed", "confirmation",
+        "expose", "exposes", "exposed", "exposing", "exposure", "reveal",
+        "reveals", "revealed", "report", "reports", "reported", "researcher",
+        "researchers", "research", "new", "newly", "recently", "recent",
+        "latest", "including", "include", "includes", "after", "amid",
+        "under", "over", "against", "via", "using", "used", "uses", "while",
+        "when", "with", "from", "that", "this", "their", "its", "into",
+        "reportedly", "allegedly", "says", "said", "claims", "claim",
+        "claimed", "according", "discovered", "finds", "found", "identified",
+        "identifies", "now", "still", "just", "also", "widely", "currently",
+        "likely", "possibly", "major", "massive",
+        # Доступ, инфраструктура
+        "admin", "admins", "administrator", "administrators", "account",
+        "accounts", "privileged", "privilege", "privileges", "escalation",
+        "backdoor", "backdoors", "system", "systems", "server", "servers",
+        "device", "devices", "network", "networks", "software", "platform",
+        "platforms", "service", "services", "tool", "tools", "access",
+        "authentication", "bypass", "bypasses", "bypassed",
+        "unauthenticated", "emergency", "urgent", "alert", "alerts",
+        "firewall", "firewalls", "vpn", "internet", "cloud", "endpoint",
+        "endpoints", "firmware", "browser", "browsers", "router", "routers",
+        "gateway", "gateways", "mobile", "phone", "phones", "application",
+        "applications",
+        # Общие слова заголовков
+        "security", "cybersecurity", "cyber", "news", "chinese", "russian",
+        "week", "weekly", "recap", "roundup", "fake", "suspected", "linked",
+        "supply", "chain", "agent", "agents", "assisted", "social",
+        "engineering", "click", "clicks", "risk", "risks", "government",
+        "enterprise", "secure", "advisory", "advisories", "one", "two",
+        "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "first", "second", "third", "fourth", "fifth", "sixth", "seventh",
+        "eighth", "ninth", "tenth", "monday", "tuesday", "wednesday",
+        "thursday", "friday", "saturday", "sunday", "january", "february",
+        "march", "april", "may", "june", "july", "august", "september",
+        "october", "november", "december", "allow", "allows", "allowed",
+        "allowing", "could", "can", "without", "hit", "hits", "poses",
+        "pose", "come", "comes", "survive", "survives", "plant", "planting",
+        "create", "creates", "created", "making", "make", "put", "puts",
+        "take", "takes", "taken",
+    }
+)
+# Порог Jaccard, если общее отличительное слово одно; при двух и более
+# общих отличительных словах заголовочный Jaccard уже не нужен.
+LLM_CONFIRM_SIMILARITY = 0.25
 _recent_stories: list[dict] = []
 
 # Интервал между проверками: 6 часов.
@@ -829,19 +913,40 @@ def _cve_conflict(left: set[str], right: set[str]) -> bool:
     return bool(left and right and left.isdisjoint(right))
 
 
+def _distinctive_words(title: str) -> set[str]:
+    """Значимые слова заголовка без общей ИБ-лексики и чисел."""
+    return {
+        word
+        for word in _story_words(title)
+        if word not in GENERIC_TITLE_WORDS and not word.isdigit()
+    }
+
+
+def _format_shared_words(shared: set[str]) -> str:
+    """Общие отличительные слова для лога или прочерк."""
+    return ",".join(sorted(shared)) or "—"
+
+
 def _confirm_llm_duplicate(
     item_cves: set[str],
     item_title: str,
     pair_title: str,
     pair_cves: set[str],
-) -> tuple[bool, float]:
-    """Подтверждает предложение LLM по CVE или Jaccard заголовков."""
+) -> tuple[bool, float, set[str]]:
+    """Подтверждает LLM-дубль: CVE, затем общие отличительные слова.
+
+    Возвращает (подтверждён, Jaccard, общие отличительные слова).
+    """
     score = _story_similarity(_story_words(item_title), _story_words(pair_title))
+    shared = _distinctive_words(item_title) & _distinctive_words(pair_title)
     if _cve_conflict(item_cves, pair_cves):
-        return False, score
+        return False, score, shared
     if item_cves & pair_cves:
-        return True, score
-    return score >= LLM_CONFIRM_SIMILARITY, score
+        return True, score, shared
+    confirmed = len(shared) >= 2 or (
+        len(shared) >= 1 and score >= LLM_CONFIRM_SIMILARITY
+    )
+    return confirmed, score, shared
 
 
 def best_story_match(
@@ -1737,7 +1842,7 @@ def analyze_candidates(
                 )
                 pair_title = str((recent_entry or {}).get("title") or "")
                 pair_cves = set((recent_entry or {}).get("cves") or set())
-                confirmed, score = _confirm_llm_duplicate(
+                confirmed, score, shared = _confirm_llm_duplicate(
                     cves_now,
                     str(item.get("title") or ""),
                     pair_title,
@@ -1745,8 +1850,9 @@ def analyze_candidates(
                 )
                 if not confirmed:
                     log.info(
-                        "[dedup] LLM unconfirmed (%.2f): %s ≈ %s",
+                        "[dedup] LLM unconfirmed (%.2f, shared=%s): %s ≈ %s",
                         score,
+                        _format_shared_words(shared),
                         item.get("title"),
                         pair_title or "—",
                     )
@@ -1769,7 +1875,7 @@ def analyze_candidates(
             ):
                 pair_item = chunk[duplicate_of]
                 pair_entry = entries[duplicate_of] if entries else None
-                confirmed, score = _confirm_llm_duplicate(
+                confirmed, score, shared = _confirm_llm_duplicate(
                     cves_now,
                     str(item.get("title") or ""),
                     str(pair_item.get("title") or ""),
@@ -1777,8 +1883,9 @@ def analyze_candidates(
                 )
                 if not confirmed:
                     log.info(
-                        "[dedup] LLM unconfirmed (%.2f): %s ≈ %s",
+                        "[dedup] LLM unconfirmed (%.2f, shared=%s): %s ≈ %s",
                         score,
+                        _format_shared_words(shared),
                         item.get("title"),
                         pair_item.get("title"),
                     )

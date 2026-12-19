@@ -285,15 +285,25 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
 
         original = app.analyze_batch
         app.analyze_batch = fake_batch
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        old_level = app.log.level
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
         try:
             analyzed, _, _, unconfirmed = app.analyze_candidates(items, object())
         finally:
+            app.log.removeHandler(handler)
+            app.log.setLevel(old_level)
             app.analyze_batch = original
 
         self.assertEqual(len(analyzed), 2)
         self.assertIsNone(analyzed[1]["duplicate_of"])
         self.assertEqual(analyzed[1]["overlap"], "none")
         self.assertEqual(unconfirmed, 1)
+        self.assertTrue(any("LLM unconfirmed" in record for record in records))
+        self.assertTrue(any("shared=" in record for record in records))
 
     def test_falls_back_to_single_calls(self):
         items = [make_item(index) for index in range(3)]
@@ -772,15 +782,17 @@ class LlmConfirmationTests(unittest.TestCase):
     def test_historical_pairs_are_confirmed(self):
         for name, first, second in self.TRUE_PAIRS:
             with self.subTest(name=name):
-                confirmed, score = app._confirm_llm_duplicate(
+                confirmed, score, shared = app._confirm_llm_duplicate(
                     set(), first, second, set()
                 )
 
-                self.assertTrue(confirmed, f"{name}: {score:.3f}")
-                self.assertGreaterEqual(score, app.LLM_CONFIRM_SIMILARITY)
+                self.assertTrue(
+                    confirmed, f"{name}: shared={sorted(shared)} jac={score:.3f}"
+                )
+                self.assertGreaterEqual(len(shared), 1)
 
     def test_different_cves_reject(self):
-        confirmed, score = app._confirm_llm_duplicate(
+        confirmed, score, shared = app._confirm_llm_duplicate(
             {"CVE-2026-142383"},
             "Hackers exploit critical FortiWeb flaw to create rogue admin accounts",
             "Hackers Exploit CVSS 10.0 SAP NetWeaver Flaw to Target Privileged Accounts",
@@ -788,11 +800,23 @@ class LlmConfirmationTests(unittest.TestCase):
         )
 
         self.assertFalse(confirmed)
-        # Jaccard сам по себе прошёл бы порог; спасает только конфликт CVE.
+        self.assertEqual(shared, set())
+        # Jaccard равен порогу, но CVE-конфликт запрещает подтверждение.
         self.assertGreaterEqual(score, app.LLM_CONFIRM_SIMILARITY)
 
+    def test_cve_conflict_rejects_even_with_shared_words(self):
+        confirmed, _score, shared = app._confirm_llm_duplicate(
+            {"CVE-2026-1111"},
+            "Microsoft Exchange zero-day exploited in attacks CVE-2026-1111",
+            "Microsoft Exchange zero-day exploited in attacks CVE-2026-2222",
+            {"CVE-2026-2222"},
+        )
+
+        self.assertFalse(confirmed)
+        self.assertGreaterEqual(len(shared), 2)
+
     def test_same_cve_confirms_even_with_low_similarity(self):
-        confirmed, _score = app._confirm_llm_duplicate(
+        confirmed, _score, _shared = app._confirm_llm_duplicate(
             {"CVE-2026-1111"},
             "Completely different headline about network gear",
             "Gardening tips for spring",
@@ -802,7 +826,7 @@ class LlmConfirmationTests(unittest.TestCase):
         self.assertTrue(confirmed)
 
     def test_no_cves_low_similarity_rejected(self):
-        confirmed, score = app._confirm_llm_duplicate(
+        confirmed, score, shared = app._confirm_llm_duplicate(
             set(),
             "Quantum computing breakthrough",
             "Gardening tips for spring",
@@ -810,6 +834,106 @@ class LlmConfirmationTests(unittest.TestCase):
         )
 
         self.assertFalse(confirmed)
+        self.assertLess(score, app.LLM_CONFIRM_SIMILARITY)
+        self.assertEqual(shared, set())
+
+    def test_negative_pairs_from_one_day_not_confirmed(self):
+        day17_titles = {
+            "cisco": "Code Execution Flaw in Cisco Firewalls Exploited in Attacks",
+            "fortiweb": (
+                "Hackers Exploit Critical FortiWeb Flaw to Plant Admin Backdoors "
+                "that Survive Patching"
+            ),
+            "doj": (
+                "Hackers Breach U.S. Justice Department Emergency Alert System "
+                "Using AI-Assisted Attack Tools"
+            ),
+            "microsoft": "Microsoft: Windows IIS2Bleed flaw now exploited in attacks",
+            "google": "FTC seeks $1 billion Google settlement over children’s Gemini privacy",
+            "php": (
+                "PHP Patches 5 Critical Flaws, Including Decades-Old Command "
+                "Execution Bugs in Its Apache Module"
+            ),
+        }
+        pairs = [
+            ("cisco", "fortiweb"),
+            ("cisco", "doj"),
+            ("cisco", "microsoft"),
+            ("cisco", "google"),
+            ("cisco", "php"),
+            ("fortiweb", "doj"),
+            ("fortiweb", "microsoft"),
+            ("fortiweb", "google"),
+            ("fortiweb", "php"),
+            ("doj", "microsoft"),
+            ("doj", "google"),
+            ("doj", "php"),
+            ("microsoft", "google"),
+            ("microsoft", "php"),
+            ("google", "php"),
+        ]
+
+        for left, right in pairs:
+            with self.subTest(pair=f"{left}/{right}"):
+                confirmed, score, shared = app._confirm_llm_duplicate(
+                    set(),
+                    day17_titles[left],
+                    day17_titles[right],
+                    set(),
+                )
+
+                self.assertFalse(
+                    confirmed, f"{left}/{right}: shared={sorted(shared)} jac={score:.3f}"
+                )
+
+    def test_other_negative_pairs_not_confirmed(self):
+        pairs = [
+            (
+                "citrix/fortinet",
+                "Citrix Patches Six Critical NetScaler Flaws That Could Allow RCE "
+                "and Authentication Bypass",
+                "Critical Fortinet Flaw Allowing Unauthenticated Code Execution "
+                "Under Active Exploitation",
+            ),
+            (
+                "android/webkit",
+                "Google Issues Patches for Critical Android Flaw That Could Allow "
+                "RCE Without User Interaction",
+                "Apple Patches 30+ iOS, macOS, Safari Flaws, Including "
+                "AI-Discovered WebKit Bugs",
+            ),
+            (
+                "metlife/sega",
+                "Insurance giant MetLife discloses breach of groups benefits portals",
+                "Sega newsletter data breach exposes 22 million email addresses",
+            ),
+            (
+                "fortiweb/sap",
+                "Hackers exploit critical FortiWeb flaw to create rogue admin accounts",
+                "Hackers Exploit CVSS 10.0 SAP NetWeaver Flaw to Target Privileged Accounts",
+            ),
+        ]
+
+        for name, first, second in pairs:
+            with self.subTest(pair=name):
+                confirmed, score, shared = app._confirm_llm_duplicate(
+                    set(), first, second, set()
+                )
+
+                self.assertFalse(
+                    confirmed, f"{name}: shared={sorted(shared)} jac={score:.3f}"
+                )
+
+    def test_common_vendor_only_not_confirmed(self):
+        confirmed, score, shared = app._confirm_llm_duplicate(
+            set(),
+            "Microsoft Rules Out Cyberattack in Outage, Warns of Phishing Campaign",
+            "Microsoft December 2026 Patch Tuesday fixes 1,541 flaws, four zero days",
+            set(),
+        )
+
+        self.assertFalse(confirmed)
+        self.assertEqual(shared, {"microsoft"})
         self.assertLess(score, app.LLM_CONFIRM_SIMILARITY)
 
 

@@ -291,9 +291,13 @@ KEV-записи уходят в Telegram отдельным сообщение�
   частичные остаются.
 - **Подтверждение LLM-дублей**: предложение модели удалить полный дубль
   (`overlap=full` внутри пачки или `seen_before`/cross) принимается только
-  при детерминированном подтверждении: пересекаются CVE **или** Jaccard
-  заголовков ≥ `LLM_CONFIRM_SIMILARITY` (0.10) и нет конфликта CVE.
-  Иначе новость остаётся, в логе — `[dedup] LLM unconfirmed (0.xx): A ≈ B`,
+  при детерминированном подтверждении. Если CVE пересекаются — да; если
+  CVE-конфликт — нет. Иначе берутся отличительные слова заголовков
+  (`_story_words` минус `GENERIC_TITLE_WORDS` и числа; вендоры, продукты и
+  платформы в общий список не входят): нужно ≥2 общих отличительных слова
+  или ≥1 при Jaccard заголовков ≥ `LLM_CONFIRM_SIMILARITY` (0.25).
+  Неподтверждённое предложение оставляет новость; в логе —
+  `[dedup] LLM unconfirmed (0.xx, shared=…): A ≈ B`,
   в `[cycle]` — счётчик `llm_unconfirmed`.
 - **CVE-дубли**: CVE берём из заголовка, summary, ссылки и разбора LLM.
   Если все CVE новости уже встречались в отправленном за окно контекста —
@@ -432,7 +436,7 @@ python -m unittest discover -s tests -v
 
 То же самое прогоняется в CI (GitHub Actions) на каждый push и PR:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Конфиги — в
-[`pyproject.toml`](pyproject.toml). Тестов — 183.
+[`pyproject.toml`](pyproject.toml). Тестов — 187.
 
 ---
 

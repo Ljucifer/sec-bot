@@ -894,6 +894,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertIn("News #0", "\n".join(sent))
         self.assertTrue(any("LLM unconfirmed" in r for r in records))
+        self.assertTrue(any("shared=" in r for r in records))
         self.assertTrue(any("llm_unconfirmed=1" in r for r in records))
 
     def test_dry_run_keeps_history(self):
