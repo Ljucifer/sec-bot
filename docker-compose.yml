@@ -29,16 +29,14 @@ services:
       - /tmp:size=16m
 
     # Секреты не хардкодятся в compose-файле, а читаются из .env:
-    # `env_file` передаёт переменные внутрь контейнера,
-    # а `${...}` в environment подставляет их при сборке конфигурации.
+    # env_file передаёт переменные внутрь контейнера.
+    # В environment — только то, что должно переопределяться из шелла.
     # Файл .env должен лежать рядом с docker-compose.yml.
     env_file:
       - .env
 
     environment:
-      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
-      TELEGRAM_TOKEN: ${TELEGRAM_TOKEN}
-      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID}
+      DRY_RUN: ${DRY_RUN:-0}
 
     # История отправленных новостей живёт в файле на хосте, поэтому
     # переживает пересоздание контейнера (docker compose up --build).
