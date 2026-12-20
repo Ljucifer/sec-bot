@@ -299,12 +299,14 @@ KEV-записи уходят в Telegram отдельным сообщение�
   Неподтверждённое предложение оставляет новость; в логе —
   `[dedup] LLM unconfirmed (0.27): A ≈ B | shared=слово(частота),…`,
   в `[cycle]` — счётчик `llm_unconfirmed`.
-- **Диагностика дублей**: раз в цикл `[dedup] recent titles (N): …`, на каждую
-  пачку `[dedup] batch titles (#offset): [0] …`; заголовки обрезаны до 120
+- **Диагностика дублей**: раз в цикл `[dedup] recent titles (N): …` и
+  `[dedup] overflow titles (M): …`, на каждую пачку
+  `[dedup] batch titles (#offset): [0] …`; заголовки обрезаны до 120
   символов, `|` внутри заменён на `/`. В строках `LLM full`, `LLM cross full`
   и `LLM unconfirmed` добавлено `shared=слово(частота),…` — частота считается
   по `_recent_titles` + текущей пачке без двух заголовков самой пары. Снимки
-  recent/batch временные (для калибровки N); частотные аннотации остаются.
+  recent/overflow/batch временные (для калибровки N); частотные аннотации
+  остаются.
 - **Cross-подтверждение**: для `seen_before` проверяются все записи
   `_recent_titles` — сначала с общим CVE, затем остальные; побеждает первая
   подтверждённая пара, и именно она попадает в `[dedup] LLM cross full: A ≈ B`
@@ -447,7 +449,7 @@ python -m unittest discover -s tests -v
 
 То же самое прогоняется в CI (GitHub Actions) на каждый push и PR:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Конфиги — в
-[`pyproject.toml`](pyproject.toml). Тестов — 197 (5 из них — `expectedFailure`,
+[`pyproject.toml`](pyproject.toml). Тестов — 198 (5 из них — `expectedFailure`,
 документирующие известную дыру «вендор + продукт»).
 
 ---

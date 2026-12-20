@@ -475,6 +475,37 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         self.assertNotIn("A|B", joined)
         self.assertNotIn("C" * 117, joined)
         self.assertIn("[dedup] batch titles (#0): [0] Batch/Title", joined)
+        self.assertIn("[dedup] overflow titles (0): —", joined)
+
+    def test_overflow_titles_logged(self):
+        original_titles = app._recent_titles
+        app._recent_titles = []
+        items = [
+            make_item(index) for index in range(app.ANALYZE_PER_CYCLE + 1)
+        ]
+
+        def fake_batch(client, chunk, recent=None):
+            return [entry(index) for index in range(len(chunk))]
+
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        old_level = app.log.level
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
+        original = app.analyze_batch
+        app.analyze_batch = fake_batch
+        try:
+            app.analyze_candidates(items, object())
+        finally:
+            app.analyze_batch = original
+            app.log.removeHandler(handler)
+            app.log.setLevel(old_level)
+            app._recent_titles = original_titles
+
+        self.assertIn(
+            "[dedup] overflow titles (1): News #0", "\n".join(records)
+        )
 
     def test_unconfirmed_full_logs_shared_frequency(self):
         original_titles = app._recent_titles

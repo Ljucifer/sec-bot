@@ -1863,6 +1863,15 @@ def analyze_candidates(
         )
         or "—",
     )
+    overflow = ordered[ANALYZE_PER_CYCLE:]
+    log.info(
+        "[dedup] overflow titles (%d): %s",
+        len(overflow),
+        " | ".join(
+            _log_title(str(item.get("title") or "")) for item in overflow
+        )
+        or "—",
+    )
 
     for start in range(0, len(budget), ANALYSIS_BATCH_SIZE):
         chunk = budget[start : start + ANALYSIS_BATCH_SIZE]
