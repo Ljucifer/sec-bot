@@ -288,6 +288,8 @@ TRANSLATION_SEPARATOR = " · "
 
 # Максимальная длина заголовка в сообщении (защита от слишком длинных).
 MAX_TITLE_LENGTH = 200
+# Длина заголовка в диагностическом логе recent/batch titles.
+LOG_TITLE_LIMIT = 120
 
 # Ограничения строк KEV: название, перевод и описание режем по границе слова.
 KEV_NAME_LIMIT = 150
@@ -900,9 +902,49 @@ def _distinctive_words(title: str) -> set[str]:
     }
 
 
-def _format_shared_words(shared: set[str]) -> str:
-    """Общие отличительные слова для лога или прочерк."""
-    return ",".join(sorted(shared)) or "—"
+def _log_title(title: str) -> str:
+    """Заголовок для диагностического лога: без |, не длиннее 120 символов."""
+    return str(title).replace("|", "/")[:LOG_TITLE_LIMIT]
+
+
+def _shared_word_frequencies(
+    shared: set[str],
+    chunk: list[dict],
+    recent_entries: list[dict],
+    excluded: list[dict | None],
+) -> dict[str, int]:
+    """Частоты общих отличительных слов в recent titles + текущей пачке.
+
+    Пара сама исключается из подсчёта (оба её заголовка).
+    """
+    excluded_ids = {id(entry) for entry in excluded if entry is not None}
+    titles = [
+        str(entry.get("title") or "")
+        for entry in recent_entries
+        if id(entry) not in excluded_ids
+    ]
+    titles.extend(
+        str(item.get("title") or "")
+        for item in chunk
+        if id(item) not in excluded_ids
+    )
+    words = [_distinctive_words(title) for title in titles]
+    return {
+        word: sum(1 for title_words in words if word in title_words)
+        for word in shared
+    }
+
+
+def _format_shared_frequencies(
+    shared: set[str],
+    frequencies: dict[str, int],
+) -> str:
+    """Строка shared=слово(частота),... для лога или прочерк."""
+    if not shared:
+        return "—"
+    return ",".join(
+        f"{word}({frequencies.get(word, 0)})" for word in sorted(shared)
+    )
 
 
 def _confirm_llm_duplicate(
@@ -1811,11 +1853,28 @@ def analyze_candidates(
     failed_analyses = 0
     unconfirmed = 0
     recent = recent_titles_snapshot()
-    if recent:
-        log.info("[dedup] context: %d recent titles", len(recent))
+    recent_entries = list(_recent_titles)
+    log.info(
+        "[dedup] recent titles (%d): %s",
+        len(recent_entries),
+        " | ".join(
+            _log_title(str(entry.get("title") or ""))
+            for entry in reversed(recent_entries)
+        )
+        or "—",
+    )
 
     for start in range(0, len(budget), ANALYSIS_BATCH_SIZE):
         chunk = budget[start : start + ANALYSIS_BATCH_SIZE]
+        log.info(
+            "[dedup] batch titles (#%d): %s",
+            start,
+            " | ".join(
+                f"[{index}] {_log_title(str(item.get('title') or ''))}"
+                for index, item in enumerate(chunk)
+            )
+            or "—",
+        )
 
         try:
             entries = analyze_batch(client, chunk, recent)
@@ -1865,13 +1924,17 @@ def analyze_candidates(
                     str(item.get("title") or ""), cves_now
                 )
                 pair_title = str((recent_entry or {}).get("title") or "")
+                frequencies = _shared_word_frequencies(
+                    shared, chunk, recent_entries, [item, recent_entry]
+                )
+                shared_text = _format_shared_frequencies(shared, frequencies)
                 if not confirmed:
                     log.info(
-                        "[dedup] LLM unconfirmed (%.2f, shared=%s): %s ≈ %s",
+                        "[dedup] LLM unconfirmed (%.2f): %s ≈ %s | shared=%s",
                         score,
-                        _format_shared_words(shared),
                         item.get("title"),
                         pair_title or "—",
+                        shared_text,
                     )
                     unconfirmed += 1
                     cross = False
@@ -1880,10 +1943,11 @@ def analyze_candidates(
                     duplicate_key = None
                 else:
                     log.info(
-                        "[dedup] LLM cross %s: %s ≈ %s",
+                        "[dedup] LLM cross %s: %s ≈ %s | shared=%s",
                         overlap,
                         item.get("title"),
                         pair_title or "—",
+                        shared_text,
                     )
             elif (
                 overlap == "full"
@@ -1898,13 +1962,17 @@ def analyze_candidates(
                     str(pair_item.get("title") or ""),
                     _entry_cves(pair_item, pair_entry),
                 )
+                frequencies = _shared_word_frequencies(
+                    shared, chunk, recent_entries, [item, pair_item]
+                )
+                shared_text = _format_shared_frequencies(shared, frequencies)
                 if not confirmed:
                     log.info(
-                        "[dedup] LLM unconfirmed (%.2f, shared=%s): %s ≈ %s",
+                        "[dedup] LLM unconfirmed (%.2f): %s ≈ %s | shared=%s",
                         score,
-                        _format_shared_words(shared),
                         item.get("title"),
                         pair_item.get("title"),
+                        shared_text,
                     )
                     unconfirmed += 1
                     overlap = "none"
@@ -1912,12 +1980,13 @@ def analyze_candidates(
                     duplicate_key = None
                 elif 0 <= duplicate_of < offset:
                     log.info(
-                        "[dedup] LLM %s: #%d ≈ #%d: %s ≈ %s",
+                        "[dedup] LLM %s: #%d ≈ #%d: %s ≈ %s | shared=%s",
                         overlap,
                         offset,
                         duplicate_of,
                         item.get("title"),
                         pair_item.get("title"),
+                        shared_text,
                     )
             elif cross:
                 log.info(

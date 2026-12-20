@@ -333,6 +333,11 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
                 "title": "Acronis Backup Plugin Bug Exploited",
                 "cves": set(),
             },
+            {
+                "ts": time.time(),
+                "title": "Acronis Cloud Backup Update",
+                "cves": set(),
+            },
         ]
         item = make_item(0)
         item["title"] = (
@@ -365,7 +370,15 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         )
         self.assertFalse(
             any(
-                "Hackers Exploit Critical Flaws in Attacks Targeting Servers" in record
+                "LLM cross full" in record
+                and "Hackers Exploit Critical Flaws in Attacks Targeting Servers"
+                in record
+                for record in records
+            )
+        )
+        self.assertTrue(
+            any(
+                "shared=acronis(1),backup(1),plugin(0)" in record
                 for record in records
             )
         )
@@ -414,6 +427,127 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
             )
         )
         self.assertTrue(any("shared=acronis" in record for record in records))
+
+    def test_diagnostic_snapshot_logs(self):
+        original_titles = app._recent_titles
+        long_title = "A|B " + "C" * 200
+        app._recent_titles = [
+            {"ts": time.time(), "title": "First|Recent", "cves": set()},
+            {"ts": time.time(), "title": long_title, "cves": set()},
+        ]
+        item = make_item(0)
+        item["title"] = "Batch|Title"
+
+        def fake_batch(client, chunk, recent=None):
+            return [
+                {
+                    "criticality": 3,
+                    "title_ru": "RU",
+                    "summary_ru": "s",
+                    "details_ru": "d",
+                    "duplicate_of": None,
+                    "overlap": "none",
+                    "cross": False,
+                }
+                for _ in chunk
+            ]
+
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        old_level = app.log.level
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
+        original = app.analyze_batch
+        app.analyze_batch = fake_batch
+        try:
+            app.analyze_candidates([item], object())
+        finally:
+            app.analyze_batch = original
+            app.log.removeHandler(handler)
+            app.log.setLevel(old_level)
+            app._recent_titles = original_titles
+
+        joined = "\n".join(records)
+        self.assertIn("[dedup] recent titles (2): ", joined)
+        self.assertIn("First/Recent", joined)
+        self.assertIn("A/B " + "C" * 116, joined)
+        self.assertNotIn("A|B", joined)
+        self.assertNotIn("C" * 117, joined)
+        self.assertIn("[dedup] batch titles (#0): [0] Batch/Title", joined)
+
+    def test_unconfirmed_full_logs_shared_frequency(self):
+        original_titles = app._recent_titles
+        app._recent_titles = [
+            {"ts": time.time(), "title": "Acronis Other Product", "cves": set()}
+        ]
+        items = [make_item(0), make_item(1)]
+        items[0]["title"] = "Acronis Backup Tool"
+        items[1]["title"] = "Acronis Cloud Service"
+
+        def fake_batch(client, chunk, recent=None):
+            return [entry(0), entry(1, duplicate_of=0)]
+
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        old_level = app.log.level
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
+        original = app.analyze_batch
+        app.analyze_batch = fake_batch
+        try:
+            analyzed, _, _, unconfirmed = app.analyze_candidates(items, object())
+        finally:
+            app.analyze_batch = original
+            app.log.removeHandler(handler)
+            app.log.setLevel(old_level)
+            app._recent_titles = original_titles
+
+        self.assertEqual(len(analyzed), 2)
+        self.assertEqual(unconfirmed, 1)
+        self.assertTrue(
+            any(
+                "LLM unconfirmed" in record and "shared=acronis(1)" in record
+                for record in records
+            )
+        )
+
+    def test_confirmed_full_logs_shared_frequency(self):
+        original_titles = app._recent_titles
+        app._recent_titles = [
+            {"ts": time.time(), "title": "Acronis Other Product", "cves": set()}
+        ]
+        items = [make_item(0), make_item(1)]
+        items[0]["title"] = "Acronis Backup Tool CVE-2026-1111"
+        items[1]["title"] = "Acronis Cloud Service CVE-2026-1111"
+
+        def fake_batch(client, chunk, recent=None):
+            return [entry(0), entry(1, duplicate_of=0)]
+
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        old_level = app.log.level
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
+        original = app.analyze_batch
+        app.analyze_batch = fake_batch
+        try:
+            analyzed, _, _, _ = app.analyze_candidates(items, object())
+        finally:
+            app.analyze_batch = original
+            app.log.removeHandler(handler)
+            app.log.setLevel(old_level)
+            app._recent_titles = original_titles
+
+        self.assertEqual(len(analyzed), 2)
+        self.assertTrue(
+            any(
+                "LLM full" in record and "shared=acronis(1)" in record
+                for record in records
+            )
+        )
 
     def test_falls_back_to_single_calls(self):
         items = [make_item(index) for index in range(3)]
@@ -1045,6 +1179,63 @@ class LlmConfirmationTests(unittest.TestCase):
         self.assertFalse(confirmed)
         self.assertEqual(shared, {"microsoft"})
         self.assertLess(score, app.LLM_CONFIRM_SIMILARITY)
+
+    VENDOR_PRODUCT_PAIRS = {
+        "microsoft": (
+            "Microsoft Windows SMB Flaw Exploited in Attacks",
+            "Microsoft Fixes Windows Kerberos Bug in Patch Tuesday",
+        ),
+        "google": (
+            "Google Chrome Update Fixes Sixth Zero-Day of the Year",
+            "Google Chrome Extensions Caught Stealing Browser Cookies",
+        ),
+        "ivanti": (
+            "Ivanti Connect Secure Flaw Exploited by Chinese Hackers",
+            "Ivanti Patches New Connect Secure Authentication Bypass",
+        ),
+        "apple": (
+            "Apple iOS Update Patches Kernel Zero-Day",
+            "Apple iOS Spyware Campaign Targets Journalists",
+        ),
+        "cisco": (
+            "Cisco IOS XE Web UI Flaw Exploited",
+            "Cisco IOS XE Devices Hit by New Backdoor Implant",
+        ),
+    }
+
+    def _assert_vendor_product_not_confirmed(self, name):
+        first, second = self.VENDOR_PRODUCT_PAIRS[name]
+        confirmed, _score, shared = app._confirm_llm_duplicate(
+            set(), first, second, set()
+        )
+        self.assertFalse(
+            confirmed,
+            f"подтверждена пара «{first}» / «{second}», shared={sorted(shared)}",
+        )
+
+    # Известная дыра: >=2 общих отличительных пропускают пары
+    # «вендор + продукт». После введения частотного порога снять
+    # @expectedFailure с пяти тестов ниже.
+
+    @unittest.expectedFailure
+    def test_vendor_product_microsoft(self):
+        self._assert_vendor_product_not_confirmed("microsoft")
+
+    @unittest.expectedFailure
+    def test_vendor_product_google(self):
+        self._assert_vendor_product_not_confirmed("google")
+
+    @unittest.expectedFailure
+    def test_vendor_product_ivanti(self):
+        self._assert_vendor_product_not_confirmed("ivanti")
+
+    @unittest.expectedFailure
+    def test_vendor_product_apple(self):
+        self._assert_vendor_product_not_confirmed("apple")
+
+    @unittest.expectedFailure
+    def test_vendor_product_cisco(self):
+        self._assert_vendor_product_not_confirmed("cisco")
 
 
 if __name__ == "__main__":
