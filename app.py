@@ -878,28 +878,6 @@ def _best_recent_match(title: str, recent: list[str]) -> str:
     return best or "—"
 
 
-def _best_recent_entry(
-    title: str,
-    cves: set[str] | None = None,
-) -> dict | None:
-    """Лучшая старая пара: с общим CVE (если есть), иначе по словам."""
-    now = time.time()
-    _prune_recent_titles(now)
-    words = _story_words(title)
-    best: dict | None = None
-    best_score = -1.0
-    fallback: dict | None = None
-    fallback_score = -1.0
-    for entry in _recent_titles:
-        score = _story_similarity(words, _story_words(entry["title"]))
-        if score > fallback_score:
-            fallback, fallback_score = entry, score
-        if cves and (entry.get("cves") or set()) & cves:
-            if score > best_score:
-                best, best_score = entry, score
-    return best or fallback
-
-
 def _story_similarity(words: set[str], other: set[str]) -> float:
     """Сходство заголовков по Jaccard; короткие наборы не сравниваем."""
     if len(words) < 3 or len(other) < 3:
@@ -947,6 +925,52 @@ def _confirm_llm_duplicate(
         len(shared) >= 1 and score >= LLM_CONFIRM_SIMILARITY
     )
     return confirmed, score, shared
+
+
+def _confirm_cross_duplicate(
+    item_title: str,
+    item_cves: set[str],
+) -> tuple[bool, float, set[str], dict | None]:
+    """Ищет подтверждение cross-дубля среди всех записей _recent_titles.
+
+    Сначала записи с общим CVE, затем остальные; побеждает первая
+    подтверждённая. Если подтверждений нет, возвращает лучшую запись по
+    числу общих отличительных слов (при равенстве — по Jaccard) для лога.
+    Возвращает (подтверждён, Jaccard, общие отличительные слова, запись).
+    """
+    now = time.time()
+    _prune_recent_titles(now)
+
+    with_cve: list[dict] = []
+    others: list[dict] = []
+    for entry in _recent_titles:
+        if item_cves and (entry.get("cves") or set()) & item_cves:
+            with_cve.append(entry)
+        else:
+            others.append(entry)
+
+    best_entry: dict | None = None
+    best_score = 0.0
+    best_shared: set[str] = set()
+    for entry in with_cve + others:
+        confirmed, score, shared = _confirm_llm_duplicate(
+            item_cves,
+            item_title,
+            str(entry.get("title") or ""),
+            set(entry.get("cves") or set()),
+        )
+        if confirmed:
+            return True, score, shared, entry
+        if (
+            best_entry is None
+            or len(shared) > len(best_shared)
+            or (len(shared) == len(best_shared) and score > best_score)
+        ):
+            best_entry = entry
+            best_score = score
+            best_shared = shared
+
+    return False, best_score, best_shared, best_entry
 
 
 def best_story_match(
@@ -1837,17 +1861,10 @@ def analyze_candidates(
             cves_now = item_cves(item) | extract_cves(str(analysis))
 
             if cross and overlap == "full":
-                recent_entry = _best_recent_entry(
+                confirmed, score, shared, recent_entry = _confirm_cross_duplicate(
                     str(item.get("title") or ""), cves_now
                 )
                 pair_title = str((recent_entry or {}).get("title") or "")
-                pair_cves = set((recent_entry or {}).get("cves") or set())
-                confirmed, score, shared = _confirm_llm_duplicate(
-                    cves_now,
-                    str(item.get("title") or ""),
-                    pair_title,
-                    pair_cves,
-                )
                 if not confirmed:
                     log.info(
                         "[dedup] LLM unconfirmed (%.2f, shared=%s): %s ≈ %s",
@@ -1866,7 +1883,7 @@ def analyze_candidates(
                         "[dedup] LLM cross %s: %s ≈ %s",
                         overlap,
                         item.get("title"),
-                        _best_recent_match(str(item.get("title") or ""), recent),
+                        pair_title or "—",
                     )
             elif (
                 overlap == "full"

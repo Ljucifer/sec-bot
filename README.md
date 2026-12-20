@@ -297,8 +297,13 @@ KEV-записи уходят в Telegram отдельным сообщение�
   платформы в общий список не входят): нужно ≥2 общих отличительных слова
   или ≥1 при Jaccard заголовков ≥ `LLM_CONFIRM_SIMILARITY` (0.25).
   Неподтверждённое предложение оставляет новость; в логе —
-  `[dedup] LLM unconfirmed (0.xx, shared=…): A ≈ B`,
+  `[dedup] LLM unconfirmed (0.00, shared=…): A ≈ B`,
   в `[cycle]` — счётчик `llm_unconfirmed`.
+- **Cross-подтверждение**: для `seen_before` проверяются все записи
+  `_recent_titles` — сначала с общим CVE, затем остальные; побеждает первая
+  подтверждённая пара, и именно она попадает в `[dedup] LLM cross full: A ≈ B`
+  (а не лучшее совпадение по Jaccard). Если не подтвердила ни одна запись,
+  в `LLM unconfirmed` показывается лучшая по числу общих отличительных слов.
 - **CVE-дубли**: CVE берём из заголовка, summary, ссылки и разбора LLM.
   Если все CVE новости уже встречались в отправленном за окно контекста —
   новость пропускается без обращения к модели; раундап с хотя бы одним новым
@@ -436,7 +441,7 @@ python -m unittest discover -s tests -v
 
 То же самое прогоняется в CI (GitHub Actions) на каждый push и PR:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Конфиги — в
-[`pyproject.toml`](pyproject.toml). Тестов — 187.
+[`pyproject.toml`](pyproject.toml). Тестов — 189.
 
 ---
 

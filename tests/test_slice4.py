@@ -305,6 +305,116 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         self.assertTrue(any("LLM unconfirmed" in record for record in records))
         self.assertTrue(any("shared=" in record for record in records))
 
+    @staticmethod
+    def _cross_batch(client, chunk, recent=None):
+        return [
+            {
+                "criticality": 4,
+                "title_ru": "RU",
+                "summary_ru": "s",
+                "details_ru": "d",
+                "duplicate_of": None,
+                "overlap": "full",
+                "cross": True,
+            }
+            for _ in chunk
+        ]
+
+    def test_cross_confirmation_uses_any_recent_entry(self):
+        original_titles = app._recent_titles
+        app._recent_titles = [
+            {
+                "ts": time.time(),
+                "title": "Hackers Exploit Critical Flaws in Attacks Targeting Servers",
+                "cves": set(),
+            },
+            {
+                "ts": time.time(),
+                "title": "Acronis Backup Plugin Bug Exploited",
+                "cves": set(),
+            },
+        ]
+        item = make_item(0)
+        item["title"] = (
+            "Hackers Exploit Two Acronis Backup Plugin Flaws in Critical Attacks"
+        )
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        old_level = app.log.level
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
+        original = app.analyze_batch
+        app.analyze_batch = self._cross_batch
+        try:
+            analyzed, _, _, unconfirmed = app.analyze_candidates([item], object())
+        finally:
+            app.analyze_batch = original
+            app.log.removeHandler(handler)
+            app.log.setLevel(old_level)
+            app._recent_titles = original_titles
+
+        self.assertTrue(analyzed[0]["cross_duplicate"])
+        self.assertEqual(unconfirmed, 0)
+        self.assertTrue(
+            any(
+                "LLM cross full" in record
+                and "Acronis Backup Plugin Bug Exploited" in record
+                for record in records
+            )
+        )
+        self.assertFalse(
+            any(
+                "Hackers Exploit Critical Flaws in Attacks Targeting Servers" in record
+                for record in records
+            )
+        )
+
+    def test_cross_unconfirmed_uses_best_shared_words(self):
+        original_titles = app._recent_titles
+        app._recent_titles = [
+            {
+                "ts": time.time(),
+                "title": "Hackers Exploit Critical Flaws in Attacks Targeting Servers",
+                "cves": set(),
+            },
+            {
+                "ts": time.time(),
+                "title": "Acronis Newsletter Data Breach Exposes Customers",
+                "cves": set(),
+            },
+        ]
+        item = make_item(0)
+        item["title"] = (
+            "Hackers Exploit Two Acronis Backup Plugin Flaws in Critical Attacks"
+        )
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        old_level = app.log.level
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
+        original = app.analyze_batch
+        app.analyze_batch = self._cross_batch
+        try:
+            analyzed, _, _, unconfirmed = app.analyze_candidates([item], object())
+        finally:
+            app.analyze_batch = original
+            app.log.removeHandler(handler)
+            app.log.setLevel(old_level)
+            app._recent_titles = original_titles
+
+        self.assertFalse(analyzed[0]["cross_duplicate"])
+        self.assertEqual(unconfirmed, 1)
+        self.assertTrue(
+            any(
+                "LLM unconfirmed" in record
+                and "Acronis Newsletter Data Breach Exposes Customers" in record
+                for record in records
+            )
+        )
+        self.assertTrue(any("shared=acronis" in record for record in records))
+
     def test_falls_back_to_single_calls(self):
         items = [make_item(index) for index in range(3)]
         calls: list[str] = []
