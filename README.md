@@ -40,11 +40,11 @@ CISA KEV (Known Exploited Vulnerabilities), просит DeepSeek оценить
 2. Пропускает то, что уже отправлял — дубли не попадают в канал.
 3. Отправляет до 20 самых свежих статей за цикл в DeepSeek **пачками по 10**.
    Один вызов на пачку возвращает JSON: критичность, перевод заголовка,
-   «Суть», «Детали» и `duplicate_of` — номер более ранней новости, если
-   перед ним то же событие другими словами:
+   «Суть», «Детали», `kind` (тип материала) и `duplicate_of` — номер более
+   ранней новости, если перед ним то же событие другими словами:
 
    ```json
-   {"items": [{"i": 0, "criticality": 5, "title_ru": "…", "summary_ru": "…", "details_ru": "…", "duplicate_of": null}]}
+   {"items": [{"i": 0, "criticality": 5, "kind": "news", "title_ru": "…", "summary_ru": "…", "details_ru": "…", "duplicate_of": null}]}
    ```
 
    Битый JSON не роняет цикл: срабатывает фолбэк на поштучный разбор.
@@ -84,7 +84,7 @@ CISA KEV (Known Exploited Vulnerabilities), просит DeepSeek оценить
              дедупликация по seen_urls.json (ключ = ссылка)
                              ▼
           DeepSeek: до 20 самых свежих, батчи по 10 (KEV — отдельным запросом)
-                             │  JSON: criticality, title_ru, summary_ru,
+                             │  JSON: criticality, kind, title_ru, summary_ru,
                              │        details_ru, duplicate_of, overlap, seen_before
                              ▼
      классификация: 5 → 🔴, 4 → 🟡⚠️, 1–3 → 🟡, без анализа → 🟡·
@@ -299,14 +299,19 @@ KEV-записи уходят в Telegram отдельным сообщение�
   Неподтверждённое предложение оставляет новость; в логе —
   `[dedup] LLM unconfirmed (0.27): A ≈ B | shared=слово(частота),…`,
   в `[cycle]` — счётчик `llm_unconfirmed`.
-- **Диагностика дублей**: раз в цикл `[dedup] recent titles (N): …` и
-  `[dedup] overflow titles (M): …`, на каждую пачку
-  `[dedup] batch titles (#offset): [0] …`; заголовки обрезаны до 120
-  символов, `|` внутри заменён на `/`. В строках `LLM full`, `LLM cross full`
-  и `LLM unconfirmed` добавлено `shared=слово(частота),…` — частота считается
-  по `_recent_titles` + текущей пачке без двух заголовков самой пары. Снимки
-  recent/overflow/batch временные (для калибровки N); частотные аннотации
-  остаются.
+- **Частотный корпус**: частота в `shared=слово(частота),…` считается по всем
+  заголовкам, которые ленты вернули за цикл до window/seen-фильтров
+  (`parsed.entries[:FETCH_DEPTH]`, включая seen и вышедшие за окно), уникальным
+  по нормализованному URL (`key`). Batch/overflow отдельно не добавляются — они
+  подмножество корпуса; KEV не входит. Пара исключается по `key`. В `[cycle]` —
+  `freq_corpus=N`.
+- **Диагностика дублей**: раз в цикл `[dedup] recent titles (N): …`,
+  `[dedup] overflow titles (M): …` и временные строки корпуса
+  `[dedup] freq corpus (N) part i/k: …` (по 20 заголовков, чтобы не упереться
+  в лимит строки Docker 16 КБ); на каждую пачку `[dedup] batch titles (#offset): [0] …`.
+  Заголовки в диагностике обрезаны до 120 символов, `|` внутри заменён на `/`.
+  Снимки recent/overflow/batch временные (для калибровки N); частотные
+  аннотации остаются.
 - **Cross-подтверждение**: для `seen_before` проверяются все записи
   `_recent_titles` — сначала с общим CVE, затем остальные; побеждает первая
   подтверждённая пара, и именно она попадает в `[dedup] LLM cross full: A ≈ B`
@@ -317,6 +322,15 @@ KEV-записи уходят в Telegram отдельным сообщение�
   новость пропускается без обращения к модели; раундап с хотя бы одним новым
   CVE остаётся. Внутри цикла новости с одинаковым набором CVE схлопываются
   в одну. В `[cycle]` это `cve_skipped`.
+- **Фильтр не-новостей**: `kind` — `news`, `opinion`, `interview`, `sponsored`,
+  `recap` или `webinar`; неизвестное/пустое значение считается `news`.
+  При `FILTER_NON_NEWS=1` не-новости не отправляются и помечаются в seen;
+  в логе — `[filter] non-news (kind): title`, в `[cycle]` — общий счётчик
+  `non_news`. Guard: материал не удаляется при `criticality >= 4` или CVE —
+  тогда `[filter] non-news (kind) kept by guard: title` и отдельный
+  `non_news_guarded` (сколько не-новостей из общего числа оставлено guard).
+  При `FILTER_NON_NEWS=0` (log-only) всё доставляется, но классификация
+  логируется и считается. KEV и overflow (без анализа) фильтр не затрагивает.
 - **ZDI-группировка**: если одного продукта набралось `ZDI_GROUP_MIN`
   advisories, дайджест схлопывает их в один блок — «ZDI: Meta FAIRChem —
   9 advisories» со ссылками на все записи.
@@ -407,6 +421,7 @@ docker compose restart                          # и отправить всё �
 | `RECENT_TITLES_TTL` | `24 * 60 * 60` | окно контекста для межцикловых повторов |
 | `RECENT_TITLES_LIMIT` | `60` | сколько заголовков передавать в промпт |
 | `DRY_RUN` | `0` | `1` — собрать и залогировать, но не отправлять |
+| `FILTER_NON_NEWS` | `0` | `1` — не отправлять не-новости (кроме guard); `0` — log-only |
 
 ---
 
@@ -417,7 +432,7 @@ docker compose restart                          # и отправить всё �
 2026-11-04 13:35:12 [INFO] sec-bot: Читаю ленту: https://www.securityweek.com/feed/
 2026-11-04 13:35:12 [INFO] sec-bot: [RSS] https://www.securityweek.com/feed/: collected 9 of 10 in 24 h
 2026-11-04 13:35:13 [INFO] sec-bot: [RSS] https://thehackernews.com/feeds/posts/default: collected 13 of 20 in 24 h
-2026-11-04 13:35:21 [INFO] sec-bot: [cycle] collected=39 kev=0 rss_new=2 window_dropped=56 dup_seen=37 dup_cycle=0 analyzed=2 ru_missing=0 llm_unconfirmed=0 story_dupes=0 story_max=0.00 kev_covered=0 cve_skipped=0 full_dupes=0 partial_dupes=0 cross_dupes=0 alerts=0 digest=2 messages=1 delivered=2 seen=142 dry_run=False
+2026-11-04 13:35:21 [INFO] sec-bot: [cycle] collected=39 kev=0 rss_new=2 window_dropped=56 dup_seen=37 dup_cycle=0 analyzed=2 ru_missing=0 freq_corpus=95 llm_unconfirmed=0 non_news=0 non_news_guarded=0 story_dupes=0 story_max=0.00 kev_covered=0 cve_skipped=0 full_dupes=0 partial_dupes=0 cross_dupes=0 alerts=0 digest=2 messages=1 delivered=2 seen=142 dry_run=False
 2026-11-04 13:35:21 [INFO] sec-bot: Сплю 6 ч до следующей проверки
 ```
 
@@ -449,7 +464,7 @@ python -m unittest discover -s tests -v
 
 То же самое прогоняется в CI (GitHub Actions) на каждый push и PR:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Конфиги — в
-[`pyproject.toml`](pyproject.toml). Тестов — 198 (5 из них — `expectedFailure`,
+[`pyproject.toml`](pyproject.toml). Тестов — 207 (5 из них — `expectedFailure`,
 документирующие известную дыру «вендор + продукт»).
 
 ---
@@ -469,6 +484,25 @@ docker compose logs -f --tail=50
 ```bash
 docker compose up -d --force-recreate   # вернуть обычный режим
 ```
+
+---
+
+## Фильтр не-новостей (FILTER_NON_NEWS)
+
+По умолчанию `FILTER_NON_NEWS=0` — **log-only**: не-новости доставляются как
+обычно, но в логе видны `[filter] non-news (kind): title` и счётчики
+`non_news`/`non_news_guarded` в `[cycle]`. Это первый прогон для проверки
+классификации.
+
+После проверки включаем фильтрацию:
+
+```bash
+FILTER_NON_NEWS=1 docker compose up -d --force-recreate
+docker compose logs -f --tail=100
+```
+
+При включённом фильтре не-новости не отправляются и помечаются в seen; guard
+оставляет материалы с `criticality >= 4` или CVE.
 
 ---
 

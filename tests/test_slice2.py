@@ -530,6 +530,108 @@ class CollectSourcesTests(unittest.TestCase):
         self.assertEqual(dropped, 0)
 
 
+class FreqCorpusTests(unittest.TestCase):
+    def setUp(self):
+        self._corpus = app._freq_corpus
+        app._freq_corpus = {}
+        self._get = app.get_with_retry
+        self._parse = app.feedparser.parse
+
+    def tearDown(self):
+        app._freq_corpus = self._corpus
+        app.get_with_retry = self._get
+        app.feedparser.parse = self._parse
+
+    def test_fetch_feed_news_collects_before_window_filter(self):
+        now = time.time()
+
+        class FakeResponse:
+            content = b""
+
+            def raise_for_status(self):
+                pass
+
+        entries = [
+            {
+                "title": "Old Microsoft patch",
+                "link": "https://example.com/a?utm_source=x",
+                "published_parsed": time.gmtime(now - 3 * 86400),
+            },
+            {
+                "title": "Old Microsoft patch duplicate",
+                "link": "https://example.com/a?utm_source=y",
+                "published_parsed": time.gmtime(now - 3 * 86400),
+            },
+            {
+                "title": "Fresh Microsoft flaw",
+                "link": "https://example.com/b",
+                "published_parsed": time.gmtime(now),
+            },
+        ]
+        app.get_with_retry = lambda url: FakeResponse()
+        app.feedparser.parse = lambda content: SimpleNamespace(
+            bozo=False, entries=entries
+        )
+
+        news, examined = app.fetch_feed_news(
+            "https://feed.example", depth=10, window_hours=24
+        )
+
+        self.assertEqual((len(news), examined), (1, 3))
+        self.assertEqual(len(app._freq_corpus), 2)
+        self.assertIn("https://example.com/a", app._freq_corpus)
+        self.assertIn("https://example.com/b", app._freq_corpus)
+        self.assertEqual(
+            app._shared_word_frequencies(
+                {"microsoft"}, app._freq_corpus, set()
+            ),
+            {"microsoft": 2},
+        )
+
+    def test_freq_corpus_logged_in_parts_of_20(self):
+        app._freq_corpus = {
+            f"https://example.com/{index}": f"Title {index}"
+            for index in range(45)
+        }
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        old_level = app.log.level
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
+        try:
+            app._log_freq_corpus()
+        finally:
+            app.log.removeHandler(handler)
+            app.log.setLevel(old_level)
+
+        lines = [record for record in records if "freq corpus" in record]
+        self.assertEqual(len(lines), 3)
+        self.assertIn("part 1/3", lines[0])
+        self.assertIn("part 2/3", lines[1])
+        self.assertIn("part 3/3", lines[2])
+        self.assertEqual(lines[0].count("Title "), 20)
+        self.assertEqual(lines[2].count("Title "), 5)
+
+    def test_shared_frequencies_exclude_pair_by_key(self):
+        # Записи корпуса — другие объекты, чем элементы пачки; исключаем
+        # именно по key, иначе пара добавит +1 к каждому своему слову.
+        corpus = {
+            "https://example.com/1": "Microsoft Windows SMB Flaw Exploited",
+            "https://example.com/2": "Microsoft Windows Kerberos Bug",
+            "https://example.com/3": "Microsoft Security Update",
+        }
+
+        frequencies = app._shared_word_frequencies(
+            {"microsoft", "windows"},
+            corpus,
+            {"https://example.com/1", "https://example.com/2"},
+        )
+
+        self.assertEqual(frequencies["microsoft"], 1)
+        self.assertEqual(frequencies["windows"], 0)
+
+
 class KevSuppressionTests(unittest.TestCase):
     def setUp(self):
         self._save = app.save_seen_urls
@@ -779,10 +881,12 @@ class PipelineTests(unittest.TestCase):
             "send_telegram_message": app.send_telegram_message,
             "save_seen_urls": app.save_seen_urls,
             "DRY_RUN": app.DRY_RUN,
+            "FILTER_NON_NEWS": app.FILTER_NON_NEWS,
             "MESSAGE_PAUSE_SECONDS": app.MESSAGE_PAUSE_SECONDS,
         }
         app.RSS_FEEDS = ["https://feed.example/"]
         app.DRY_RUN = False
+        app.FILTER_NON_NEWS = False
         app.MESSAGE_PAUSE_SECONDS = 0
         app.save_seen_urls = lambda seen: None
         app.translate_kev_articles = lambda articles, client: {}
@@ -816,6 +920,240 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("2 алерта", alert_text)  # 20 и 10 попали в анализ
         self.assertTrue(any("🔴" in text for text in sent))
         self.assertTrue(any("🟡" in text for text in sent))
+
+    def test_cycle_logs_freq_corpus(self):
+        original_corpus = app._freq_corpus
+        items = [make_item(0)]
+
+        def fake_fetch(feed_url):
+            app._freq_corpus["https://example.com/0"] = items[0]["title"]
+            app._freq_corpus["https://example.com/old"] = "Old Microsoft patch"
+            return (items, len(items))
+
+        app.fetch_feed_news = fake_fetch
+        app.fetch_kev_articles = lambda seen: []
+        app.analyze_news = lambda client, title, summary: "[Критичность: 3] Суть: т."
+        sent: list[str] = []
+        app.send_telegram_message = lambda token, chat_id, text: sent.append(text)
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        old_level = app.log.level
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
+        try:
+            app.process_all_feeds(object(), "t", "c", app.SeenStore())
+        finally:
+            app.log.removeHandler(handler)
+            app.log.setLevel(old_level)
+            app._freq_corpus = original_corpus
+
+        self.assertTrue(any("freq_corpus=2" in record for record in records))
+        self.assertTrue(
+            any(
+                "[dedup] freq corpus (2) part 1/1:" in record
+                for record in records
+            )
+        )
+
+    def _run_filtered_cycle(self, items, batch_entries):
+        app.fetch_feed_news = lambda feed_url: (items, len(items))
+        app.fetch_kev_articles = lambda seen: []
+        app.analyze_batch = lambda client, chunk, recent=None: batch_entries
+
+    def test_non_news_filter_drops_8_titles(self):
+        kinds = {
+            "How SelectQuote Turned Compliance Into Better Access Control": (
+                "sponsored"
+            ),
+            "⚡ Recap: WeChat 0-Click, Microsoft 365 Spoofing, Redis Hack, "
+            "AI Passcode Guessing and More": "recap",
+            "America's Cybersecurity Wake-Up Call": "opinion",
+            "2026: The Year Cybersecurity Changed Speed": "opinion",
+            "Hollie Hennessy: OT has no air gap. Here's what leaders must fix": (
+                "interview"
+            ),
+            "Your Post-Quantum Migration Needs Five Deadlines": "opinion",
+            "Theresa Lanowitz on AI-driven offensive security and cyber "
+            "resilience": "interview",
+            "Rik Turner on AI's double-edged impact on cybersecurity and "
+            "2027 risks": "interview",
+        }
+        titles = list(kinds)
+        items = [make_item(index) for index in range(len(titles))]
+        for item, title in zip(items, titles):
+            item["title"] = title
+        app.FILTER_NON_NEWS = True
+        app.fetch_feed_news = lambda feed_url: (items, len(items))
+        app.fetch_kev_articles = lambda seen: []
+
+        def fake_batch(client, chunk, recent=None):
+            return [
+                {
+                    "criticality": 3,
+                    "kind": kinds[item["title"]],
+                    "title_ru": "RU",
+                    "summary_ru": "s",
+                    "details_ru": "d",
+                    "duplicate_of": None,
+                    "overlap": "none",
+                    "cross": False,
+                }
+                for item in chunk
+            ]
+
+        app.analyze_batch = fake_batch
+        sent: list[str] = []
+        app.send_telegram_message = lambda token, chat_id, text: sent.append(text)
+        seen = app.SeenStore()
+
+        with self.assertLogs(app.log, level="INFO") as logs:
+            app.process_all_feeds(object(), "t", "c", seen)
+
+        self.assertEqual(sent, [])
+        self.assertEqual(len(seen), 8)
+        self.assertEqual(
+            sum("[filter] non-news (" in line for line in logs.output), 8
+        )
+        self.assertTrue(
+            any(
+                "non_news=8 non_news_guarded=0" in line
+                for line in logs.output
+            )
+        )
+
+    def test_opinion_with_cve_is_delivered(self):
+        original_titles = app._recent_titles
+        original_stories = app._recent_stories
+        app._recent_titles = []
+        app._recent_stories = []
+        item = make_item(0)
+        item["title"] = "Acme flaw CVE-2026-88888 patched"
+        app.FILTER_NON_NEWS = True
+        self._run_filtered_cycle(
+            [item],
+            [
+                {
+                    "criticality": 3,
+                    "kind": "opinion",
+                    "title_ru": "RU",
+                    "summary_ru": "s",
+                    "details_ru": "d",
+                    "duplicate_of": None,
+                    "overlap": "none",
+                    "cross": False,
+                }
+            ],
+        )
+        sent: list[str] = []
+        app.send_telegram_message = lambda token, chat_id, text: sent.append(text)
+        seen = app.SeenStore()
+
+        try:
+            with self.assertLogs(app.log, level="INFO") as logs:
+                app.process_all_feeds(object(), "t", "c", seen)
+        finally:
+            app._recent_titles = original_titles
+            app._recent_stories = original_stories
+
+        self.assertTrue(any(item["title"] in text for text in sent))
+        self.assertIn(item["link"], seen)
+        self.assertTrue(
+            any(
+                "[filter] non-news (opinion) kept by guard" in line
+                for line in logs.output
+            )
+        )
+        self.assertTrue(
+            any(
+                "non_news=1 non_news_guarded=1" in line
+                for line in logs.output
+            )
+        )
+
+    def test_sponsored_alert_is_delivered(self):
+        item = make_item(0)
+        item["title"] = "Acme major breach"
+        app.FILTER_NON_NEWS = True
+        self._run_filtered_cycle(
+            [item],
+            [
+                {
+                    "criticality": 5,
+                    "kind": "sponsored",
+                    "title_ru": "RU",
+                    "summary_ru": "s",
+                    "details_ru": "d",
+                    "duplicate_of": None,
+                    "overlap": "none",
+                    "cross": False,
+                }
+            ],
+        )
+        sent: list[str] = []
+        app.send_telegram_message = lambda token, chat_id, text: sent.append(text)
+        seen = app.SeenStore()
+
+        with self.assertLogs(app.log, level="INFO") as logs:
+            app.process_all_feeds(object(), "t", "c", seen)
+
+        self.assertTrue(any(item["title"] in text for text in sent))
+        self.assertIn(item["link"], seen)
+        self.assertTrue(
+            any(
+                "[filter] non-news (sponsored) kept by guard" in line
+                for line in logs.output
+            )
+        )
+        self.assertTrue(
+            any(
+                "non_news=1 non_news_guarded=1" in line
+                for line in logs.output
+            )
+        )
+
+    def test_non_news_log_only_mode_delivers(self):
+        item = make_item(0)
+        item["title"] = "Acme analysis piece"
+        app.FILTER_NON_NEWS = False
+        self._run_filtered_cycle(
+            [item],
+            [
+                {
+                    "criticality": 3,
+                    "kind": "opinion",
+                    "title_ru": "RU",
+                    "summary_ru": "s",
+                    "details_ru": "d",
+                    "duplicate_of": None,
+                    "overlap": "none",
+                    "cross": False,
+                }
+            ],
+        )
+        sent: list[str] = []
+        app.send_telegram_message = lambda token, chat_id, text: sent.append(text)
+        seen = app.SeenStore()
+
+        with self.assertLogs(app.log, level="INFO") as logs:
+            app.process_all_feeds(object(), "t", "c", seen)
+
+        self.assertTrue(any(item["title"] in text for text in sent))
+        self.assertTrue(
+            any(
+                "[filter] non-news (opinion): Acme analysis piece" in line
+                for line in logs.output
+            )
+        )
+        self.assertFalse(
+            any("kept by guard" in line for line in logs.output)
+        )
+        self.assertTrue(
+            any(
+                "non_news=1 non_news_guarded=0" in line
+                for line in logs.output
+            )
+        )
 
     def test_full_duplicate_is_skipped_and_marked_seen(self):
         items = [make_item(0), make_item(1)]

@@ -46,12 +46,14 @@ def entry(
     details="D",
     overlap=None,
     seen_before=False,
+    kind="news",
 ):
     if overlap is None:
         overlap = "full" if duplicate_of is not None else "none"
     return {
         "i": index,
         "criticality": criticality,
+        "kind": kind,
         "title_ru": title_ru if title_ru is not None else f"RU {index}",
         "summary_ru": summary,
         "details_ru": details,
@@ -68,6 +70,27 @@ class BatchParseTests(unittest.TestCase):
 
         self.assertEqual(parsed[0]["criticality"], 4)
         self.assertEqual(parsed[1]["duplicate_of"], 0)
+
+    def test_kind_normalized_and_defaults_to_news(self):
+        missing_kind = entry(3)
+        del missing_kind["kind"]
+        raw = json.dumps(
+            {
+                "items": [
+                    entry(0, kind="opinion"),
+                    entry(1, kind=" WEBINAR "),
+                    entry(2, kind="unknown"),
+                    missing_kind,
+                ]
+            }
+        )
+
+        parsed = app._parse_batch_response(raw, 4)
+
+        self.assertEqual(
+            [item["kind"] for item in parsed if item is not None],
+            ["opinion", "webinar", "news", "news"],
+        )
 
     def test_code_fence_stripped(self):
         raw = "```json\n" + json.dumps({"items": [entry(0)]}) + "\n```"
@@ -179,7 +202,9 @@ class AnalyzeBatchTests(unittest.TestCase):
         user = calls[0]["messages"][1]["content"]
         self.assertIn("[0] News #0", user)
         self.assertIn("[1] News #1", user)
-        self.assertIn("duplicate_of", calls[0]["messages"][0]["content"])
+        system = calls[0]["messages"][0]["content"]
+        self.assertIn("duplicate_of", system)
+        self.assertIn("kind", system)
 
     def test_recent_titles_go_to_prompt(self):
         calls = []
@@ -242,6 +267,13 @@ class AnalyzeNewsTests(unittest.TestCase):
 
 
 class AnalyzeCandidatesBatchTests(unittest.TestCase):
+    def setUp(self):
+        self._freq_corpus_original = app._freq_corpus
+        app._freq_corpus = {}
+
+    def tearDown(self):
+        app._freq_corpus = self._freq_corpus_original
+
     def test_uses_batch_and_keeps_duplicate_links(self):
         items = [make_item(index) for index in range(25)]
         for item in items:
@@ -327,22 +359,34 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
                 "ts": time.time(),
                 "title": "Hackers Exploit Critical Flaws in Attacks Targeting Servers",
                 "cves": set(),
+                "key": "https://e.com/distractor",
             },
             {
                 "ts": time.time(),
                 "title": "Acronis Backup Plugin Bug Exploited",
                 "cves": set(),
+                "key": "https://e.com/acronis-pair",
             },
             {
                 "ts": time.time(),
                 "title": "Acronis Cloud Backup Update",
                 "cves": set(),
+                "key": "https://e.com/acronis-extra",
             },
         ]
         item = make_item(0)
         item["title"] = (
             "Hackers Exploit Two Acronis Backup Plugin Flaws in Critical Attacks"
         )
+        item["key"] = "https://e.com/0"
+        app._freq_corpus = {
+            "https://e.com/0": item["title"],
+            "https://e.com/acronis-pair": "Acronis Backup Plugin Bug Exploited",
+            "https://e.com/acronis-extra": "Acronis Cloud Backup Update",
+            "https://e.com/distractor": (
+                "Hackers Exploit Critical Flaws in Attacks Targeting Servers"
+            ),
+        }
         records: list[str] = []
         handler = logging.Handler()
         handler.emit = lambda record: records.append(record.getMessage())
@@ -509,12 +553,15 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
 
     def test_unconfirmed_full_logs_shared_frequency(self):
         original_titles = app._recent_titles
-        app._recent_titles = [
-            {"ts": time.time(), "title": "Acronis Other Product", "cves": set()}
-        ]
+        app._recent_titles = []
         items = [make_item(0), make_item(1)]
         items[0]["title"] = "Acronis Backup Tool"
         items[1]["title"] = "Acronis Cloud Service"
+        app._freq_corpus = {
+            "https://e.com/0": items[0]["title"],
+            "https://e.com/1": items[1]["title"],
+            "https://e.com/extra": "Acronis Other Product",
+        }
 
         def fake_batch(client, chunk, recent=None):
             return [entry(0), entry(1, duplicate_of=0)]
@@ -546,12 +593,15 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
 
     def test_confirmed_full_logs_shared_frequency(self):
         original_titles = app._recent_titles
-        app._recent_titles = [
-            {"ts": time.time(), "title": "Acronis Other Product", "cves": set()}
-        ]
+        app._recent_titles = []
         items = [make_item(0), make_item(1)]
         items[0]["title"] = "Acronis Backup Tool CVE-2026-1111"
         items[1]["title"] = "Acronis Cloud Service CVE-2026-1111"
+        app._freq_corpus = {
+            "https://e.com/0": items[0]["title"],
+            "https://e.com/1": items[1]["title"],
+            "https://e.com/extra": "Acronis Other Product",
+        }
 
         def fake_batch(client, chunk, recent=None):
             return [entry(0), entry(1, duplicate_of=0)]

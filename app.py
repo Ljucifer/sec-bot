@@ -75,6 +75,10 @@ BATCH_ANALYSIS_PROMPT = (
     "Для каждой новости верни объект с полями: "
     "i — номер новости из входа; "
     "criticality — целое 1-5 (5 — 0-day или массовый взлом, 1 — мнение); "
+    "kind — тип материала: news (обычная новость), opinion (колонка/мнение), "
+    "interview (интервью), sponsored (спонсорский/партнёрский материал), "
+    "recap (дайджест/недельный обзор), webinar (анонс вебинара); "
+    "если сомневаешься — news; "
     "title_ru — перевод заголовка на русский, одной строкой; "
     "summary_ru — суть одним предложением; "
     "details_ru — детали, 2-3 предложения; "
@@ -127,6 +131,20 @@ MESSAGE_PAUSE_SECONDS = 1
 # DRY_RUN=1 — собрать и разложить по сообщениям, но не отправлять.
 DRY_RUN = os.getenv("DRY_RUN", "").strip().lower() in {"1", "true", "yes", "on"}
 
+# FILTER_NON_NEWS=1 — не отправлять не-новости (с guard по критичности/CVE).
+FILTER_NON_NEWS = os.getenv("FILTER_NON_NEWS", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
+# Типы материалов из батч-разбора. Всё, кроме news, — не-новость.
+CONTENT_KINDS = frozenset(
+    {"news", "opinion", "interview", "sponsored", "recap", "webinar"}
+)
+NON_NEWS_KINDS = CONTENT_KINDS - {"news"}
+
 # --- CISA KEV (Known Exploited Vulnerabilities) ---
 CISA_KEV_URL = (
     "https://www.cisa.gov/sites/default/files/feeds/"
@@ -143,6 +161,10 @@ KEV_WINDOW_DAYS = 7
 RECENT_TITLES_TTL = 24 * 60 * 60
 RECENT_TITLES_LIMIT = 60
 _recent_titles: list[dict] = []
+
+# Заголовки, которые ленты вернули за цикл до window/seen-фильтров:
+# key (нормализованный URL) -> title. Основа частот для подтверждения дублей.
+_freq_corpus: dict[str, str] = {}
 
 # Детект дублей-историй: совпадение CVE или почти идентичный заголовок (48 ч).
 STORY_TTL_SECONDS = 48 * 60 * 60
@@ -661,13 +683,16 @@ def fetch_feed_news(
 
     news: list[dict] = []
     for entry in candidates:
+        # Корпус частот: все заголовки ленты до window/seen-фильтров.
+        # Уникальность — по нормализованному URL (news_key), не по заголовку.
+        title = clean_text(entry.get("title") or "Без заголовка")
+        link = entry.get("link") or ""
+        _freq_corpus.setdefault(news_key({"title": title, "link": link}), title)
+
         published = entry_published(entry)
         if published is not None and published < cutoff:
             continue
 
-        # `entry.get(...) or ...` — страховка от None вместо строки.
-        title = clean_text(entry.get("title") or "Без заголовка")
-        link = entry.get("link") or ""
         summary = clean_text(entry.get("summary") or entry.get("description") or "")
         news.append(
             {
@@ -856,7 +881,10 @@ def remember_titles(items: list[dict]) -> None:
         if title:
             cves = item_cves(item)
             cves |= extract_cves(str(item.get("analysis") or ""))
-            _recent_titles.append({"ts": now, "title": title, "cves": cves})
+            key = str(item.get("key") or news_key(item))
+            _recent_titles.append(
+                {"ts": now, "title": title, "cves": cves, "key": key}
+            )
     _prune_recent_titles(now)
 
 
@@ -907,27 +935,46 @@ def _log_title(title: str) -> str:
     return str(title).replace("|", "/")[:LOG_TITLE_LIMIT]
 
 
+def _entry_key(entry: dict | None) -> str:
+    """Ключ записи (нормализованный URL) для исключения пары из частот."""
+    if not entry:
+        return ""
+    return str(entry.get("key") or news_key(entry))
+
+
+def _log_freq_corpus() -> None:
+    """Логирует корпус частот частями по 20 заголовков (драйвер режет 16 КБ)."""
+    entries = list(_freq_corpus.items())
+    total = len(entries)
+    if not entries:
+        log.info("[dedup] freq corpus (0) part 1/1: —")
+        return
+
+    part_size = 20
+    total_parts = (total + part_size - 1) // part_size
+    for part_number, start in enumerate(range(0, total, part_size), start=1):
+        titles = " | ".join(
+            _log_title(title)
+            for _key, title in entries[start : start + part_size]
+        )
+        log.info(
+            "[dedup] freq corpus (%d) part %d/%d: %s",
+            total,
+            part_number,
+            total_parts,
+            titles,
+        )
+
+
 def _shared_word_frequencies(
     shared: set[str],
-    chunk: list[dict],
-    recent_entries: list[dict],
-    excluded: list[dict | None],
+    corpus: dict[str, str],
+    excluded_keys: set[str],
 ) -> dict[str, int]:
-    """Частоты общих отличительных слов в recent titles + текущей пачке.
-
-    Пара сама исключается из подсчёта (оба её заголовка).
-    """
-    excluded_ids = {id(entry) for entry in excluded if entry is not None}
+    """Частоты общих отличительных слов в корпусе без ключей пары."""
     titles = [
-        str(entry.get("title") or "")
-        for entry in recent_entries
-        if id(entry) not in excluded_ids
+        title for key, title in corpus.items() if key not in excluded_keys
     ]
-    titles.extend(
-        str(item.get("title") or "")
-        for item in chunk
-        if id(item) not in excluded_ids
-    )
     words = [_distinctive_words(title) for title in titles]
     return {
         word: sum(1 for title_words in words if word in title_words)
@@ -1342,6 +1389,15 @@ def _strip_code_fence(raw: str) -> str:
     return text.strip()
 
 
+def _normalize_kind(value: object) -> str:
+    """Приводит kind к допустимому значению; неизвестное — news."""
+    if isinstance(value, str):
+        kind = value.strip().lower()
+        if kind in CONTENT_KINDS:
+            return kind
+    return "news"
+
+
 def _parse_batch_response(raw: str, count: int) -> list[dict | None] | None:
     """Разбирает JSON-ответ батча в список записей по индексам.
 
@@ -1413,6 +1469,7 @@ def _parse_batch_response(raw: str, count: int) -> list[dict | None] | None:
 
         parsed[index] = {
             "criticality": criticality,
+            "kind": _normalize_kind(entry.get("kind")),
             "duplicate_of": duplicate_of,
             "overlap": overlap,
             "cross": seen_before,
@@ -1852,6 +1909,7 @@ def analyze_candidates(
     unanalyzed: list[dict] = []
     failed_analyses = 0
     unconfirmed = 0
+    _log_freq_corpus()
     recent = recent_titles_snapshot()
     recent_entries = list(_recent_titles)
     log.info(
@@ -1933,8 +1991,16 @@ def analyze_candidates(
                     str(item.get("title") or ""), cves_now
                 )
                 pair_title = str((recent_entry or {}).get("title") or "")
+                excluded_keys = {
+                    key
+                    for key in (
+                        _entry_key(item),
+                        _entry_key(recent_entry),
+                    )
+                    if key
+                }
                 frequencies = _shared_word_frequencies(
-                    shared, chunk, recent_entries, [item, recent_entry]
+                    shared, _freq_corpus, excluded_keys
                 )
                 shared_text = _format_shared_frequencies(shared, frequencies)
                 if not confirmed:
@@ -1971,8 +2037,16 @@ def analyze_candidates(
                     str(pair_item.get("title") or ""),
                     _entry_cves(pair_item, pair_entry),
                 )
+                excluded_keys = {
+                    key
+                    for key in (
+                        _entry_key(item),
+                        _entry_key(pair_item),
+                    )
+                    if key
+                }
                 frequencies = _shared_word_frequencies(
-                    shared, chunk, recent_entries, [item, pair_item]
+                    shared, _freq_corpus, excluded_keys
                 )
                 shared_text = _format_shared_frequencies(shared, frequencies)
                 if not confirmed:
@@ -2015,12 +2089,14 @@ def analyze_candidates(
                 )
 
             title_ru, clean_analysis = extract_title_ru(analysis)
+            kind = _normalize_kind(entry.get("kind")) if entry else "news"
             analyzed.append(
                 {
                     **item,
                     "analysis": clean_analysis,
                     "title_ru": title_ru,
                     "criticality": extract_criticality(clean_analysis),
+                    "kind": kind,
                     "duplicate_of": duplicate_of,
                     "duplicate_key": duplicate_key,
                     "overlap": overlap,
@@ -2459,6 +2535,8 @@ def collect_sources(seen_urls: SeenStore) -> tuple[list[dict], list[dict], int]:
     Возвращает (rss_items, kev_articles, window_dropped). Ошибка одной ленты
     не прерывает сбор; KEV-записи уже отфильтрованы по seen_urls.
     """
+    global _freq_corpus
+    _freq_corpus = {}
     rss_items: list[dict] = []
     window_dropped = 0
 
@@ -2534,19 +2612,74 @@ def dedupe_cycle(
     return fresh, dup_seen, dup_cycle, rss_new, story_dupes, story_max
 
 
+def _filter_non_news(
+    items: list[dict],
+    seen_urls: SeenStore,
+) -> tuple[list[dict], int, int]:
+    """Убирает не-новости при FILTER_NON_NEWS=1; в log-only только считает.
+
+    Guard: критичность >= 4 или CVE — не удаляем. Возвращает
+    (оставшиеся, всего не-новостей, из них сохранено guard).
+    """
+    kept: list[dict] = []
+    dropped_keys: list[str] = []
+    non_news = 0
+    non_news_guarded = 0
+
+    for item in items:
+        kind = _normalize_kind(item.get("kind"))
+        if kind not in NON_NEWS_KINDS:
+            kept.append(item)
+            continue
+
+        non_news += 1
+        cves = item_cves(item) | extract_cves(str(item.get("analysis") or ""))
+        criticality = item.get("criticality")
+        guarded = (
+            isinstance(criticality, int) and criticality >= 4
+        ) or bool(cves)
+        title = str(item.get("title") or "")
+
+        if guarded:
+            non_news_guarded += 1
+            log.info(
+                "[filter] non-news (%s) kept by guard: %s", kind, title
+            )
+            kept.append(item)
+            continue
+
+        log.info("[filter] non-news (%s): %s", kind, title)
+        if FILTER_NON_NEWS:
+            key = _entry_key(item)
+            if key:
+                dropped_keys.append(key)
+        else:
+            kept.append(item)
+
+    if dropped_keys:
+        seen_urls.update(dropped_keys)
+        save_seen_urls(seen_urls)
+
+    return kept, non_news, non_news_guarded
+
+
 def analyze_cycle(
     fresh: list[dict],
     client: OpenAI,
     seen_urls: SeenStore,
-) -> tuple[list[dict], list[dict], int, int, int, int, int, int]:
+) -> tuple[list[dict], list[dict], int, int, int, int, int, int, int, int]:
     """Анализирует новости и убирает дубли, найденные LLM/CVE.
 
     Возвращает (analyzed, unanalyzed, analysis_failed, llm_unconfirmed,
-    cross_dupes, cve_skipped, full_dupes, partial_dupes).
+    non_news, non_news_guarded, cross_dupes, cve_skipped, full_dupes,
+    partial_dupes).
     """
     known_cves = recent_cves_snapshot()
     analyzed, unanalyzed, analysis_failed, llm_unconfirmed = analyze_candidates(
         fresh, client
+    )
+    analyzed, non_news, non_news_guarded = _filter_non_news(
+        analyzed, seen_urls
     )
 
     cross_dupes = sum(1 for item in analyzed if item.get("cross_duplicate"))
@@ -2559,6 +2692,8 @@ def analyze_cycle(
         unanalyzed,
         analysis_failed,
         llm_unconfirmed,
+        non_news,
+        non_news_guarded,
         cross_dupes,
         cve_skipped,
         full_dupes,
@@ -2663,6 +2798,8 @@ def process_all_feeds(
         unanalyzed,
         analysis_failed,
         llm_unconfirmed,
+        non_news,
+        non_news_guarded,
         cross_dupes,
         cve_skipped,
         full_dupes,
@@ -2695,8 +2832,9 @@ def process_all_feeds(
 
     log.info(
         "[cycle] collected=%d kev=%d rss_new=%d window_dropped=%d "
-        "dup_seen=%d dup_cycle=%d analyzed=%d ru_missing=%d "
-        "llm_unconfirmed=%d story_dupes=%d story_max=%.2f "
+        "dup_seen=%d dup_cycle=%d analyzed=%d ru_missing=%d freq_corpus=%d "
+        "llm_unconfirmed=%d non_news=%d non_news_guarded=%d "
+        "story_dupes=%d story_max=%.2f "
         "kev_covered=%d cve_skipped=%d full_dupes=%d partial_dupes=%d "
         "cross_dupes=%d alerts=%d digest=%d messages=%d "
         "delivered=%d seen=%d dry_run=%s",
@@ -2708,7 +2846,10 @@ def process_all_feeds(
         dup_cycle,
         len(analyzed),
         ru_missing,
+        len(_freq_corpus),
         llm_unconfirmed,
+        non_news,
+        non_news_guarded,
         story_dupes,
         story_max,
         kev_covered,

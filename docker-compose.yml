@@ -37,6 +37,7 @@ services:
 
     environment:
       DRY_RUN: ${DRY_RUN:-0}
+      FILTER_NON_NEWS: ${FILTER_NON_NEWS:-0}
 
     # История отправленных новостей живёт в файле на хосте, поэтому
     # переживает пересоздание контейнера (docker compose up --build).
