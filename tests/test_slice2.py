@@ -981,7 +981,7 @@ class PipelineTests(unittest.TestCase):
         }
         titles = list(kinds)
         items = [make_item(index) for index in range(len(titles))]
-        for item, title in zip(items, titles):
+        for item, title in zip(items, titles, strict=True):
             item["title"] = title
         app.FILTER_NON_NEWS = True
         app.fetch_feed_news = lambda feed_url: (items, len(items))
