@@ -86,8 +86,8 @@ BATCH_ANALYSIS_PROMPT = (
     "details_ru — детали, 2-3 предложения; "
     "duplicate_of — номер более ранней новости из текущего списка, если она "
     "описывает то же событие, иначе null; "
-    "seen_index — номер [R0], [R1]… из блока «Ранее отправлено», если новость "
-    "повторяет её, иначе null; "
+    "seen_index — целое число N из метки [RN] в блоке «Ранее отправлено», "
+    "если новость повторяет её (для [R3] верни 3), иначе null; "
     "Сравнивай смысл: перефразированный заголовок об одном событии — это повтор; "
     "совпадение только вендора или общей темы (патчи, утечка) — не повтор. "
     "Разные продукты или вендоры — разные события, даже если формулировка "
@@ -1306,6 +1306,23 @@ def _normalize_kind(value: object) -> str:
     return "news"
 
 
+def _normalize_seen_index(value: object) -> int | None:
+    """Номер из «Ранее отправлено»: 3, "3", "R3" или "[R3]" → 3.
+
+    Пустое значение — None. Нераспознанное — -1: вызывающий код запишет
+    его в лог как неверный номер и оставит новость.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    text = str(value).strip().lower()
+    if text in {"", "null", "none"}:
+        return None
+    match = re.fullmatch(r"\[?r?(\d+)\]?", text)
+    return int(match.group(1)) if match else -1
+
+
 def _parse_batch_response(raw: str, count: int) -> list[dict | None] | None:
     """Разбирает JSON-ответ батча в список записей по индексам.
 
@@ -1344,9 +1361,7 @@ def _parse_batch_response(raw: str, count: int) -> list[dict | None] | None:
             criticality = max(1, min(5, criticality))
 
         duplicate_of = entry.get("duplicate_of")
-        seen_index = entry.get("seen_index")
-        if isinstance(seen_index, bool) or not isinstance(seen_index, int):
-            seen_index = None
+        seen_index = _normalize_seen_index(entry.get("seen_index"))
         if (
             isinstance(duplicate_of, bool)
             or not isinstance(duplicate_of, int)

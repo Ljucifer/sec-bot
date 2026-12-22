@@ -453,7 +453,7 @@ python -m unittest discover -s tests -v
 
 То же самое прогоняется в CI (GitHub Actions) на каждый push и PR:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Конфиги — в
-[`pyproject.toml`](pyproject.toml). Тестов — 209 (5 из них — `expectedFailure`,
+[`pyproject.toml`](pyproject.toml). Тестов — 211 (5 из них — `expectedFailure`,
 документирующие известную дыру «вендор + продукт»).
 
 ---

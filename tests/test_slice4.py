@@ -189,6 +189,29 @@ class BatchParseTests(unittest.TestCase):
         self.assertEqual(parsed[0]["seen_index"], 0)
         self.assertEqual(parsed[0]["overlap"], "full")
 
+    def test_seen_index_normalization(self):
+        for value in (3, "3", "R3", "[R3]"):
+            with self.subTest(value=value):
+                raw = json.dumps(
+                    {"items": [entry(0, seen_index=value, overlap="full")]}
+                )
+                parsed = app._parse_batch_response(raw, 1)
+                self.assertEqual(parsed[0]["seen_index"], 3)
+
+        for value in (None, "null"):
+            with self.subTest(value=value):
+                raw = json.dumps(
+                    {"items": [entry(0, seen_index=value, overlap="full")]}
+                )
+                parsed = app._parse_batch_response(raw, 1)
+                self.assertIsNone(parsed[0]["seen_index"])
+
+        raw = json.dumps(
+            {"items": [entry(0, seen_index="abc", overlap="full")]}
+        )
+        parsed = app._parse_batch_response(raw, 1)
+        self.assertEqual(parsed[0]["seen_index"], -1)
+
     def test_non_dict_entries_ignored(self):
         raw = json.dumps({"items": ["мусор", entry(0)]})
         parsed = app._parse_batch_response(raw, 1)
@@ -212,6 +235,7 @@ class AnalyzeBatchTests(unittest.TestCase):
         self.assertIn("duplicate_of", system)
         self.assertIn("kind", system)
         self.assertIn("история успеха клиента вендора", system)
+        self.assertIn("для [R3] верни 3", system)
 
     def test_recent_titles_go_to_prompt(self):
         calls = []
@@ -1148,6 +1172,62 @@ class LlmConfirmationTests(unittest.TestCase):
         self.assertTrue(
             any(
                 "LLM unconfirmed (invalid seen_index 99)" in record
+                for record in records
+            )
+        )
+
+    def test_unparsed_seen_index_string_keeps_item(self):
+        original_titles = app._recent_titles
+        original_batch = app.analyze_batch
+        original_level = app.log.level
+        now = time.time()
+        item = make_item(0)
+        item["title"] = "Hackers Accessed Data of 26.5 Million Yazio Users"
+        app._recent_titles = [
+            {
+                "ts": now,
+                "title": "Gardening tips for the spring season",
+                "cves": set(),
+            },
+        ]
+
+        def fake_batch(client, chunk, recent=None):
+            raw = json.dumps(
+                {
+                    "items": [
+                        entry(
+                            0,
+                            criticality=4,
+                            seen_index="abc",
+                            overlap="full",
+                        )
+                    ]
+                }
+            )
+            return app._parse_batch_response(raw, len(chunk))
+
+        app.analyze_batch = fake_batch
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
+        try:
+            analyzed, _, _, unconfirmed = app.analyze_candidates(
+                [item], object()
+            )
+        finally:
+            app.analyze_batch = original_batch
+            app._recent_titles = original_titles
+            app.log.removeHandler(handler)
+            app.log.setLevel(original_level)
+
+        self.assertEqual(len(analyzed), 1)
+        self.assertFalse(analyzed[0]["cross_duplicate"])
+        self.assertEqual(unconfirmed, 1)
+        self.assertTrue(
+            any(
+                "LLM unconfirmed (invalid seen_index -1)" in record
                 for record in records
             )
         )
