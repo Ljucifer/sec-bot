@@ -323,13 +323,14 @@ KEV-записи уходят в Telegram отдельным сообщение�
   CVE остаётся. Внутри цикла новости с одинаковым набором CVE схлопываются
   в одну. В `[cycle]` это `cve_skipped`.
 - **Фильтр не-новостей**: `kind` — `news`, `opinion`, `interview`, `sponsored`,
-  `recap` или `webinar`; неизвестное/пустое значение считается `news`.
-  При `FILTER_NON_NEWS=1` не-новости не отправляются и помечаются в seen;
+  `recap` или `webinar`; неизвестное/пустое значение считается `news`,
+  `sponsored` включает истории успеха клиентов вендора. При `FILTER_NON_NEWS=1`
+  не-новости с `criticality` 1–2 и без CVE не отправляются и помечаются в seen;
   в логе — `[filter] non-news (kind): title`, в `[cycle]` — общий счётчик
-  `non_news`. Guard: материал не удаляется при `criticality >= 4` или CVE —
-  тогда `[filter] non-news (kind) kept by guard: title` и отдельный
-  `non_news_guarded` (сколько не-новостей из общего числа оставлено guard).
-  При `FILTER_NON_NEWS=0` (log-only) всё доставляется, но классификация
+  `non_news`. Guard: материал не удаляется при `criticality >= 3`, неизвестной
+  критичности или CVE — тогда `[filter] non-news (kind) kept by guard: title`
+  и отдельный `non_news_guarded` (сколько не-новостей из общего числа оставлено
+  guard). При `FILTER_NON_NEWS=0` (log-only) всё доставляется, но классификация
   логируется и считается. KEV и overflow (без анализа) фильтр не затрагивает.
 - **ZDI-группировка**: если одного продукта набралось `ZDI_GROUP_MIN`
   advisories, дайджест схлопывает их в один блок — «ZDI: Meta FAIRChem —
@@ -464,7 +465,7 @@ python -m unittest discover -s tests -v
 
 То же самое прогоняется в CI (GitHub Actions) на каждый push и PR:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Конфиги — в
-[`pyproject.toml`](pyproject.toml). Тестов — 207 (5 из них — `expectedFailure`,
+[`pyproject.toml`](pyproject.toml). Тестов — 209 (5 из них — `expectedFailure`,
 документирующие известную дыру «вендор + продукт»).
 
 ---
@@ -489,10 +490,10 @@ docker compose up -d --force-recreate   # вернуть обычный режи
 
 ## Фильтр не-новостей (FILTER_NON_NEWS)
 
-По умолчанию `FILTER_NON_NEWS=0` — **log-only**: не-новости доставляются как
-обычно, но в логе видны `[filter] non-news (kind): title` и счётчики
-`non_news`/`non_news_guarded` в `[cycle]`. Это первый прогон для проверки
-классификации.
+Фильтр откалиброван на 75 живых заголовках. По умолчанию `FILTER_NON_NEWS=0` —
+**log-only**: не-новости доставляются как обычно, но в логе видны
+`[filter] non-news (kind): title` и счётчики `non_news`/`non_news_guarded`
+в `[cycle]`. Это первый прогон для проверки классификации; включает владелец.
 
 После проверки включаем фильтрацию:
 
@@ -501,8 +502,9 @@ FILTER_NON_NEWS=1 docker compose up -d --force-recreate
 docker compose logs -f --tail=100
 ```
 
-При включённом фильтре не-новости не отправляются и помечаются в seen; guard
-оставляет материалы с `criticality >= 4` или CVE.
+При включённом фильтре не-новости с `criticality` 1–2 и без CVE не
+отправляются и помечаются в seen; guard оставляет материалы с
+`criticality >= 3`, неизвестной критичностью или CVE.
 
 ---
 

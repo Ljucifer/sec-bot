@@ -76,7 +76,8 @@ BATCH_ANALYSIS_PROMPT = (
     "i — номер новости из входа; "
     "criticality — целое 1-5 (5 — 0-day или массовый взлом, 1 — мнение); "
     "kind — тип материала: news (обычная новость), opinion (колонка/мнение), "
-    "interview (интервью), sponsored (спонсорский/партнёрский материал), "
+    "interview (интервью), sponsored (спонсорский/партнёрский материал, "
+    "в том числе история успеха клиента вендора), "
     "recap (дайджест/недельный обзор), webinar (анонс вебинара); "
     "если сомневаешься — news; "
     "title_ru — перевод заголовка на русский, одной строкой; "
@@ -2636,7 +2637,7 @@ def _filter_non_news(
         cves = item_cves(item) | extract_cves(str(item.get("analysis") or ""))
         criticality = item.get("criticality")
         guarded = (
-            isinstance(criticality, int) and criticality >= 4
+            not isinstance(criticality, int) or criticality >= 3
         ) or bool(cves)
         title = str(item.get("title") or "")
 

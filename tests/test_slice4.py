@@ -205,6 +205,7 @@ class AnalyzeBatchTests(unittest.TestCase):
         system = calls[0]["messages"][0]["content"]
         self.assertIn("duplicate_of", system)
         self.assertIn("kind", system)
+        self.assertIn("история успеха клиента вендора", system)
 
     def test_recent_titles_go_to_prompt(self):
         calls = []
