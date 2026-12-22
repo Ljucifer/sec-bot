@@ -40,11 +40,12 @@ CISA KEV (Known Exploited Vulnerabilities), просит DeepSeek оценить
 2. Пропускает то, что уже отправлял — дубли не попадают в канал.
 3. Отправляет до 20 самых свежих статей за цикл в DeepSeek **пачками по 10**.
    Один вызов на пачку возвращает JSON: критичность, перевод заголовка,
-   «Суть», «Детали», `kind` (тип материала) и `duplicate_of` — номер более
-   ранней новости, если перед ним то же событие другими словами:
+   «Суть», «Детали», `kind` (тип материала), `seen_index` (номер `[R…]`
+   ранее отправленной новости) и `duplicate_of` — номер более ранней новости,
+   если перед ним то же событие другими словами:
 
    ```json
-   {"items": [{"i": 0, "criticality": 5, "kind": "news", "title_ru": "…", "summary_ru": "…", "details_ru": "…", "duplicate_of": null}]}
+   {"items": [{"i": 0, "criticality": 5, "kind": "news", "seen_index": null, "title_ru": "…", "summary_ru": "…", "details_ru": "…", "duplicate_of": null}]}
    ```
 
    Битый JSON не роняет цикл: срабатывает фолбэк на поштучный разбор.
@@ -85,7 +86,7 @@ CISA KEV (Known Exploited Vulnerabilities), просит DeepSeek оценить
                              ▼
           DeepSeek: до 20 самых свежих, батчи по 10 (KEV — отдельным запросом)
                              │  JSON: criticality, kind, title_ru, summary_ru,
-                             │        details_ru, duplicate_of, overlap, seen_before
+                             │        details_ru, duplicate_of, overlap, seen_index
                              ▼
      классификация: 5 → 🔴, 4 → 🟡⚠️, 1–3 → 🟡, без анализа → 🟡·
                              ▼
@@ -285,38 +286,25 @@ KEV-записи уходят в Telegram отдельным сообщение�
   в логе — `[dedup] LLM full: #2 ≈ #1`. Полные дубли не отправляются,
   частичные остаются.
 - **Межцикловые повторы**: в промпт передаются до 60 заголовков за последние
-  24 часа; если новость повторяет одну из них, модель ставит
-  `seen_before: true`. В `[cycle]` это `cross_dupes`, в логе —
-  `[dedup] LLM cross full: … ≈ …`. Полные межцикловые дубли не отправляются,
-  частичные остаются.
+  24 часа с номерами `[R0]`, `[R1]`…; если новость повторяет одну из них,
+  модель возвращает её номер в `seen_index`. В `[cycle]` это `cross_dupes`,
+  в логе — `[dedup] LLM cross full: … ≈ …`. Полные межцикловые дубли не
+  отправляются, частичные остаются.
 - **Подтверждение LLM-дублей**: предложение модели удалить полный дубль
-  (`overlap=full` внутри пачки или `seen_before`/cross) принимается только
-  при детерминированном подтверждении. Если CVE пересекаются — да; если
-  CVE-конфликт — нет. Иначе берутся отличительные слова заголовков
-  (`_story_words` минус `GENERIC_TITLE_WORDS` и числа; вендоры, продукты и
-  платформы в общий список не входят): нужно ≥2 общих отличительных слова
+  (`overlap=full` внутри пачки или cross) принимается только против
+  выбранной записи `seen_index` и только при детерминированном подтверждении.
+  Если CVE пересекаются — да; если CVE-конфликт — нет. Для шаблонных
+  ZDI-заголовков без общего CVE подтверждение запрещено. Иначе берутся
+  отличительные слова заголовков (`_story_words` минус `GENERIC_TITLE_WORDS`
+  и числа; слова нормализуются NFKD с удалением диакритики; вендоры, продукты
+  и платформы в общий список не входят): нужно ≥2 общих отличительных слова
   или ≥1 при Jaccard заголовков ≥ `LLM_CONFIRM_SIMILARITY` (0.25).
-  Неподтверждённое предложение оставляет новость; в логе —
-  `[dedup] LLM unconfirmed (0.27): A ≈ B | shared=слово(частота),…`,
-  в `[cycle]` — счётчик `llm_unconfirmed`.
-- **Частотный корпус**: частота в `shared=слово(частота),…` считается по всем
-  заголовкам, которые ленты вернули за цикл до window/seen-фильтров
-  (`parsed.entries[:FETCH_DEPTH]`, включая seen и вышедшие за окно), уникальным
-  по нормализованному URL (`key`). Batch/overflow отдельно не добавляются — они
-  подмножество корпуса; KEV не входит. Пара исключается по `key`. В `[cycle]` —
-  `freq_corpus=N`.
-- **Диагностика дублей**: раз в цикл `[dedup] recent titles (N): …`,
-  `[dedup] overflow titles (M): …` и временные строки корпуса
-  `[dedup] freq corpus (N) part i/k: …` (по 20 заголовков, чтобы не упереться
-  в лимит строки Docker 16 КБ); на каждую пачку `[dedup] batch titles (#offset): [0] …`.
-  Заголовки в диагностике обрезаны до 120 символов, `|` внутри заменён на `/`.
-  Снимки recent/overflow/batch временные (для калибровки N); частотные
-  аннотации остаются.
-- **Cross-подтверждение**: для `seen_before` проверяются все записи
-  `_recent_titles` — сначала с общим CVE, затем остальные; побеждает первая
-  подтверждённая пара, и именно она попадает в `[dedup] LLM cross full: A ≈ B`
-  (а не лучшее совпадение по Jaccard). Если не подтвердила ни одна запись,
-  в `LLM unconfirmed` показывается лучшая по числу общих отличительных слов.
+  Неверный `seen_index` или неподтверждённая пара оставляют новость; в логе —
+  `[dedup] LLM unconfirmed (0.27): A ≈ B | shared=слово,…`, в `[cycle]` —
+  счётчик `llm_unconfirmed`.
+- **Cross-подтверждение**: подтверждение идёт только против записи, на которую
+  указал `seen_index` в том же снимке, что ушёл в промпт; перебора других
+  записей нет. Cross partial логируется по той же выбранной записи.
 - **CVE-дубли**: CVE берём из заголовка, summary, ссылки и разбора LLM.
   Если все CVE новости уже встречались в отправленном за окно контекста —
   новость пропускается без обращения к модели; раундап с хотя бы одним новым
@@ -433,7 +421,7 @@ docker compose restart                          # и отправить всё �
 2026-11-04 13:35:12 [INFO] sec-bot: Читаю ленту: https://www.securityweek.com/feed/
 2026-11-04 13:35:12 [INFO] sec-bot: [RSS] https://www.securityweek.com/feed/: collected 9 of 10 in 24 h
 2026-11-04 13:35:13 [INFO] sec-bot: [RSS] https://thehackernews.com/feeds/posts/default: collected 13 of 20 in 24 h
-2026-11-04 13:35:21 [INFO] sec-bot: [cycle] collected=39 kev=0 rss_new=2 window_dropped=56 dup_seen=37 dup_cycle=0 analyzed=2 ru_missing=0 freq_corpus=95 llm_unconfirmed=0 non_news=0 non_news_guarded=0 story_dupes=0 story_max=0.00 kev_covered=0 cve_skipped=0 full_dupes=0 partial_dupes=0 cross_dupes=0 alerts=0 digest=2 messages=1 delivered=2 seen=142 dry_run=False
+2026-11-04 13:35:21 [INFO] sec-bot: [cycle] collected=39 kev=0 rss_new=2 window_dropped=56 dup_seen=37 dup_cycle=0 analyzed=2 ru_missing=0 llm_unconfirmed=0 non_news=0 non_news_guarded=0 story_dupes=0 story_max=0.00 kev_covered=0 cve_skipped=0 full_dupes=0 partial_dupes=0 cross_dupes=0 alerts=0 digest=2 messages=1 delivered=2 seen=142 dry_run=False
 2026-11-04 13:35:21 [INFO] sec-bot: Сплю 6 ч до следующей проверки
 ```
 
@@ -465,7 +453,7 @@ python -m unittest discover -s tests -v
 
 То же самое прогоняется в CI (GitHub Actions) на каждый push и PR:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Конфиги — в
-[`pyproject.toml`](pyproject.toml). Тестов — 210 (5 из них — `expectedFailure`,
+[`pyproject.toml`](pyproject.toml). Тестов — 209 (5 из них — `expectedFailure`,
 документирующие известную дыру «вендор + продукт»).
 
 ---
@@ -493,13 +481,18 @@ docker compose up -d --force-recreate   # вернуть обычный режи
 Фильтр откалиброван на 75 живых заголовках. По умолчанию `FILTER_NON_NEWS=0` —
 **log-only**: не-новости доставляются как обычно, но в логе видны
 `[filter] non-news (kind): title` и счётчики `non_news`/`non_news_guarded`
-в `[cycle]`. Это первый прогон для проверки классификации; включает владелец.
+в `[cycle]`. Включает владелец.
 
-После проверки включаем фильтрацию:
+Для включения добавьте в `.env`:
+
+```dotenv
+FILTER_NON_NEWS=1
+```
+
+и перезапустите сервис:
 
 ```bash
-FILTER_NON_NEWS=1 docker compose up -d --force-recreate
-docker compose logs -f --tail=100
+docker compose up -d
 ```
 
 При включённом фильтре не-новости с `criticality` 1–2 и без CVE не

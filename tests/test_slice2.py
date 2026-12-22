@@ -530,108 +530,6 @@ class CollectSourcesTests(unittest.TestCase):
         self.assertEqual(dropped, 0)
 
 
-class FreqCorpusTests(unittest.TestCase):
-    def setUp(self):
-        self._corpus = app._freq_corpus
-        app._freq_corpus = {}
-        self._get = app.get_with_retry
-        self._parse = app.feedparser.parse
-
-    def tearDown(self):
-        app._freq_corpus = self._corpus
-        app.get_with_retry = self._get
-        app.feedparser.parse = self._parse
-
-    def test_fetch_feed_news_collects_before_window_filter(self):
-        now = time.time()
-
-        class FakeResponse:
-            content = b""
-
-            def raise_for_status(self):
-                pass
-
-        entries = [
-            {
-                "title": "Old Microsoft patch",
-                "link": "https://example.com/a?utm_source=x",
-                "published_parsed": time.gmtime(now - 3 * 86400),
-            },
-            {
-                "title": "Old Microsoft patch duplicate",
-                "link": "https://example.com/a?utm_source=y",
-                "published_parsed": time.gmtime(now - 3 * 86400),
-            },
-            {
-                "title": "Fresh Microsoft flaw",
-                "link": "https://example.com/b",
-                "published_parsed": time.gmtime(now),
-            },
-        ]
-        app.get_with_retry = lambda url: FakeResponse()
-        app.feedparser.parse = lambda content: SimpleNamespace(
-            bozo=False, entries=entries
-        )
-
-        news, examined = app.fetch_feed_news(
-            "https://feed.example", depth=10, window_hours=24
-        )
-
-        self.assertEqual((len(news), examined), (1, 3))
-        self.assertEqual(len(app._freq_corpus), 2)
-        self.assertIn("https://example.com/a", app._freq_corpus)
-        self.assertIn("https://example.com/b", app._freq_corpus)
-        self.assertEqual(
-            app._shared_word_frequencies(
-                {"microsoft"}, app._freq_corpus, set()
-            ),
-            {"microsoft": 2},
-        )
-
-    def test_freq_corpus_logged_in_parts_of_20(self):
-        app._freq_corpus = {
-            f"https://example.com/{index}": f"Title {index}"
-            for index in range(45)
-        }
-        records: list[str] = []
-        handler = logging.Handler()
-        handler.emit = lambda record: records.append(record.getMessage())
-        old_level = app.log.level
-        app.log.setLevel(logging.INFO)
-        app.log.addHandler(handler)
-        try:
-            app._log_freq_corpus()
-        finally:
-            app.log.removeHandler(handler)
-            app.log.setLevel(old_level)
-
-        lines = [record for record in records if "freq corpus" in record]
-        self.assertEqual(len(lines), 3)
-        self.assertIn("part 1/3", lines[0])
-        self.assertIn("part 2/3", lines[1])
-        self.assertIn("part 3/3", lines[2])
-        self.assertEqual(lines[0].count("Title "), 20)
-        self.assertEqual(lines[2].count("Title "), 5)
-
-    def test_shared_frequencies_exclude_pair_by_key(self):
-        # Записи корпуса — другие объекты, чем элементы пачки; исключаем
-        # именно по key, иначе пара добавит +1 к каждому своему слову.
-        corpus = {
-            "https://example.com/1": "Microsoft Windows SMB Flaw Exploited",
-            "https://example.com/2": "Microsoft Windows Kerberos Bug",
-            "https://example.com/3": "Microsoft Security Update",
-        }
-
-        frequencies = app._shared_word_frequencies(
-            {"microsoft", "windows"},
-            corpus,
-            {"https://example.com/1", "https://example.com/2"},
-        )
-
-        self.assertEqual(frequencies["microsoft"], 1)
-        self.assertEqual(frequencies["windows"], 0)
-
-
 class KevSuppressionTests(unittest.TestCase):
     def setUp(self):
         self._save = app.save_seen_urls
@@ -921,41 +819,6 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(any("🔴" in text for text in sent))
         self.assertTrue(any("🟡" in text for text in sent))
 
-    def test_cycle_logs_freq_corpus(self):
-        original_corpus = app._freq_corpus
-        items = [make_item(0)]
-
-        def fake_fetch(feed_url):
-            app._freq_corpus["https://example.com/0"] = items[0]["title"]
-            app._freq_corpus["https://example.com/old"] = "Old Microsoft patch"
-            return (items, len(items))
-
-        app.fetch_feed_news = fake_fetch
-        app.fetch_kev_articles = lambda seen: []
-        app.analyze_news = lambda client, title, summary: "[Критичность: 3] Суть: т."
-        sent: list[str] = []
-        app.send_telegram_message = lambda token, chat_id, text: sent.append(text)
-        records: list[str] = []
-        handler = logging.Handler()
-        handler.emit = lambda record: records.append(record.getMessage())
-        old_level = app.log.level
-        app.log.setLevel(logging.INFO)
-        app.log.addHandler(handler)
-        try:
-            app.process_all_feeds(object(), "t", "c", app.SeenStore())
-        finally:
-            app.log.removeHandler(handler)
-            app.log.setLevel(old_level)
-            app._freq_corpus = original_corpus
-
-        self.assertTrue(any("freq_corpus=2" in record for record in records))
-        self.assertTrue(
-            any(
-                "[dedup] freq corpus (2) part 1/1:" in record
-                for record in records
-            )
-        )
-
     def _run_filtered_cycle(self, items, batch_entries):
         app.fetch_feed_news = lambda feed_url: (items, len(items))
         app.fetch_kev_articles = lambda seen: []
@@ -997,7 +860,7 @@ class PipelineTests(unittest.TestCase):
                     "details_ru": "d",
                     "duplicate_of": None,
                     "overlap": "none",
-                    "cross": False,
+                    "seen_index": None,
                 }
                 for item in chunk
             ]
@@ -1041,7 +904,7 @@ class PipelineTests(unittest.TestCase):
                     "details_ru": "d",
                     "duplicate_of": None,
                     "overlap": "none",
-                    "cross": False,
+                    "seen_index": None,
                 }
             ],
         )
@@ -1086,7 +949,7 @@ class PipelineTests(unittest.TestCase):
                     "details_ru": "d",
                     "duplicate_of": None,
                     "overlap": "none",
-                    "cross": False,
+                    "seen_index": None,
                 }
             ],
         )
@@ -1127,7 +990,7 @@ class PipelineTests(unittest.TestCase):
                     "details_ru": "d",
                     "duplicate_of": None,
                     "overlap": "none",
-                    "cross": False,
+                    "seen_index": None,
                 }
             ],
         )
@@ -1170,7 +1033,7 @@ class PipelineTests(unittest.TestCase):
                     "details_ru": "d",
                     "duplicate_of": None,
                     "overlap": "none",
-                    "cross": False,
+                    "seen_index": None,
                 }
             ],
         )
@@ -1211,7 +1074,7 @@ class PipelineTests(unittest.TestCase):
                     "details_ru": "d",
                     "duplicate_of": None,
                     "overlap": "none",
-                    "cross": False,
+                    "seen_index": None,
                 }
             ],
         )
@@ -1270,7 +1133,7 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("<b>Контекст</b> — 1 новость", sent[0])
         self.assertEqual(len(seen), 2)
 
-    def test_seen_before_injection_delivered(self):
+    def test_seen_index_injection_delivered(self):
         original_titles = app._recent_titles
         app._recent_titles = [
             {
@@ -1292,7 +1155,7 @@ class PipelineTests(unittest.TestCase):
                     "details_ru": "d",
                     "duplicate_of": None,
                     "overlap": "full",
-                    "cross": True,
+                    "seen_index": 0,
                 }
             ]
 
