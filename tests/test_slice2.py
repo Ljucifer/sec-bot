@@ -229,10 +229,12 @@ class ZdiGroupTests(unittest.TestCase):
         original = {
             "send_telegram_message": app.send_telegram_message,
             "save_seen_urls": app.save_seen_urls,
+            "save_recent_state": app.save_recent_state,
             "MESSAGE_PAUSE_SECONDS": app.MESSAGE_PAUSE_SECONDS,
         }
         app.send_telegram_message = lambda *args: None
         app.save_seen_urls = lambda seen: None
+        app.save_recent_state = lambda: None
         app.MESSAGE_PAUSE_SECONDS = 0
         try:
             seen = set()
@@ -252,12 +254,14 @@ class DeliverBatchesTests(unittest.TestCase):
         self.original = {
             "send_telegram_message": app.send_telegram_message,
             "save_seen_urls": app.save_seen_urls,
+            "save_recent_state": app.save_recent_state,
             "DRY_RUN": app.DRY_RUN,
             "MESSAGE_PAUSE_SECONDS": app.MESSAGE_PAUSE_SECONDS,
             "_recent_titles": app._recent_titles,
             "_recent_stories": app._recent_stories,
         }
         app.save_seen_urls = lambda seen: None
+        app.save_recent_state = lambda: None
         app.MESSAGE_PAUSE_SECONDS = 0
         app._recent_titles = []
         app._recent_stories = []
@@ -778,6 +782,7 @@ class PipelineTests(unittest.TestCase):
             "analyze_batch": app.analyze_batch,
             "send_telegram_message": app.send_telegram_message,
             "save_seen_urls": app.save_seen_urls,
+            "save_recent_state": app.save_recent_state,
             "DRY_RUN": app.DRY_RUN,
             "FILTER_NON_NEWS": app.FILTER_NON_NEWS,
             "MESSAGE_PAUSE_SECONDS": app.MESSAGE_PAUSE_SECONDS,
@@ -787,6 +792,7 @@ class PipelineTests(unittest.TestCase):
         app.FILTER_NON_NEWS = False
         app.MESSAGE_PAUSE_SECONDS = 0
         app.save_seen_urls = lambda seen: None
+        app.save_recent_state = lambda: None
         app.translate_kev_articles = lambda articles, client: {}
 
     def tearDown(self):

@@ -323,6 +323,12 @@ REQUIRED_ENV_VARS = ("DEEPSEEK_API_KEY", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SEEN_URLS_FILE = os.path.join(BASE_DIR, "seen_urls.json")
 
+# Недавняя память для дедупликации: заголовки и истории. Хранится отдельно
+# от seen_urls.json, чтобы не менять формат истории отправленного.
+STATE_DIR = os.path.join(BASE_DIR, "state")
+RECENT_STATE_FILE = os.path.join(STATE_DIR, "recent.json")
+RECENT_STATE_VERSION = 1
+
 # Максимум записей в истории дедупликации: старые обрезаем при сохранении.
 MAX_SEEN_URLS = 5000
 
@@ -1031,6 +1037,173 @@ def _story_entry(item: dict) -> dict:
 def remember_story(item: dict) -> None:
     """Запоминает историю для сравнения в следующих циклах."""
     _recent_stories.append(_story_entry(item))
+
+
+def _quarantine_recent_state() -> None:
+    """Откладывает битый recent.json в сторону, чтобы не мешал старту."""
+    bad_path = RECENT_STATE_FILE + ".bad"
+    try:
+        os.replace(RECENT_STATE_FILE, bad_path)
+        log.warning("Битый recent.json сохранён как %s", bad_path)
+    except OSError as exc:
+        log.warning("Не удалось сохранить копию %s: %s", RECENT_STATE_FILE, exc)
+
+
+def _state_cves(raw: object) -> set[str]:
+    if not isinstance(raw, list) or not all(isinstance(cve, str) for cve in raw):
+        raise ValueError("cves должен быть списком строк")
+    return set(raw)
+
+
+def _recent_state_from_payload(data: object) -> tuple[list[dict], list[dict]]:
+    if not isinstance(data, dict):
+        raise ValueError("ожидался объект")
+
+    version = data.get("version")
+    if (
+        not isinstance(version, int)
+        or isinstance(version, bool)
+        or version != RECENT_STATE_VERSION
+    ):
+        raise ValueError("неподдерживаемая версия")
+
+    raw_titles = data.get("titles")
+    raw_stories = data.get("stories")
+    if not isinstance(raw_titles, list) or not isinstance(raw_stories, list):
+        raise ValueError("titles и stories должны быть списками")
+
+    titles: list[dict] = []
+    for raw in raw_titles:
+        if not isinstance(raw, dict):
+            raise ValueError("titles: ожидался объект")
+        ts = raw.get("ts")
+        title = raw.get("title")
+        key = raw.get("key")
+        if (
+            not isinstance(ts, (int, float))
+            or isinstance(ts, bool)
+            or not isinstance(title, str)
+            or not isinstance(key, str)
+        ):
+            raise ValueError("titles: неверные поля")
+        titles.append(
+            {
+                "ts": float(ts),
+                "title": title,
+                "cves": _state_cves(raw.get("cves")),
+                "key": key,
+            }
+        )
+
+    stories: list[dict] = []
+    for raw in raw_stories:
+        if not isinstance(raw, dict):
+            raise ValueError("stories: ожидался объект")
+        ts = raw.get("ts")
+        title = raw.get("title")
+        if (
+            not isinstance(ts, (int, float))
+            or isinstance(ts, bool)
+            or not isinstance(title, str)
+        ):
+            raise ValueError("stories: неверные поля")
+        stories.append(
+            {
+                "ts": float(ts),
+                "cves": _state_cves(raw.get("cves")),
+                "words": _story_words(title),
+                "title": title,
+                "advisory": _is_advisory_title(title),
+            }
+        )
+
+    return titles, stories
+
+
+def load_recent_state() -> None:
+    """Загружает recent.json; при любой проблеме стартует с пустой памятью."""
+    global _recent_titles, _recent_stories
+
+    try:
+        with open(RECENT_STATE_FILE, encoding="utf-8") as file:
+            data = json.load(file)
+        titles, stories = _recent_state_from_payload(data)
+    except FileNotFoundError:
+        _recent_titles = []
+        _recent_stories = []
+        log.info("Файл %s не найден — recent-память пуста", RECENT_STATE_FILE)
+        return
+    except (OSError, ValueError) as exc:
+        log.warning(
+            "Не удалось прочитать %s (%s) — recent-память сброшена",
+            RECENT_STATE_FILE,
+            exc,
+        )
+        _quarantine_recent_state()
+        _recent_titles = []
+        _recent_stories = []
+        return
+
+    now = time.time()
+    _recent_titles = titles
+    _recent_stories = stories
+    _prune_recent_titles(now)
+    _prune_stories(now)
+    log.info(
+        "Загружено recent-память: %d titles, %d stories",
+        len(_recent_titles),
+        len(_recent_stories),
+    )
+
+
+def save_recent_state() -> None:
+    """Атомарно сохраняет recent-память; ошибка записи не должна ронять цикл."""
+    if DRY_RUN:
+        return
+
+    now = time.time()
+    _prune_recent_titles(now)
+    _prune_stories(now)
+    payload = {
+        "version": RECENT_STATE_VERSION,
+        "titles": [
+            {
+                "ts": float(entry.get("ts") or 0.0),
+                "title": str(entry.get("title") or ""),
+                "cves": sorted(str(cve) for cve in (entry.get("cves") or set())),
+                "key": str(entry.get("key") or ""),
+            }
+            for entry in _recent_titles
+        ],
+        "stories": [
+            {
+                "ts": float(entry.get("ts") or 0.0),
+                "title": str(entry.get("title") or ""),
+                "cves": sorted(str(cve) for cve in (entry.get("cves") or set())),
+            }
+            for entry in _recent_stories
+        ],
+    }
+    tmp_path = RECENT_STATE_FILE + ".tmp"
+
+    try:
+        state_dir = os.path.dirname(RECENT_STATE_FILE)
+        if state_dir:
+            os.makedirs(state_dir, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as file:
+            json.dump(payload, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+        os.replace(tmp_path, RECENT_STATE_FILE)
+    except (OSError, TypeError) as exc:
+        log.warning(
+            "Не удалось сохранить recent-память в %s: %s",
+            RECENT_STATE_FILE,
+            exc,
+        )
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 def _kev_covered_pairs(
@@ -2416,6 +2589,7 @@ def deliver_batches(
         for item in sent_titles:
             if not item.get("is_kev"):
                 remember_story(item)
+        save_recent_state()
 
         sent_messages += 1
         delivered_items += sum(
@@ -2876,6 +3050,7 @@ def main() -> None:
 
     # Историю читаем один раз при старте, дальше держим в памяти и дописываем.
     seen_urls = load_seen_urls()
+    load_recent_state()
 
     log.info(
         "Старт. Лент: %d, сбор: до %d/лента за %d ч, анализ: %d/цикл, "

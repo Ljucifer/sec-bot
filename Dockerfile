@@ -18,7 +18,8 @@ COPY --chown=root:root --chmod=444 app.py .
 
 # Не работаем от root — хорошая практика для сетевых сервисов.
 RUN groupadd --gid 10001 bot \
-    && useradd --no-create-home --uid 10001 --gid 10001 bot
+    && useradd --no-create-home --uid 10001 --gid 10001 bot \
+    && install -d -o 10001 -g 10001 -m 0750 /app/state
 USER 10001:10001
 
 # Метка живости обновляется в конце каждого цикла; 8 ч — с запасом на 6-часовой
