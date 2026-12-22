@@ -990,7 +990,7 @@ class PipelineTests(unittest.TestCase):
         def fake_batch(client, chunk, recent=None):
             return [
                 {
-                    "criticality": 3,
+                    "criticality": 2,
                     "kind": kinds[item["title"]],
                     "title_ru": "RU",
                     "summary_ru": "s",
@@ -1120,7 +1120,7 @@ class PipelineTests(unittest.TestCase):
             [item],
             [
                 {
-                    "criticality": 3,
+                    "criticality": 2,
                     "kind": "opinion",
                     "title_ru": "RU",
                     "summary_ru": "s",
@@ -1151,6 +1151,91 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(
             any(
                 "non_news=1 non_news_guarded=0" in line
+                for line in logs.output
+            )
+        )
+
+    def test_recap_with_criticality_3_is_delivered(self):
+        item = make_item(0)
+        item["title"] = "Acme weekly recap"
+        app.FILTER_NON_NEWS = True
+        self._run_filtered_cycle(
+            [item],
+            [
+                {
+                    "criticality": 3,
+                    "kind": "recap",
+                    "title_ru": "RU",
+                    "summary_ru": "s",
+                    "details_ru": "d",
+                    "duplicate_of": None,
+                    "overlap": "none",
+                    "cross": False,
+                }
+            ],
+        )
+        sent: list[str] = []
+        app.send_telegram_message = lambda token, chat_id, text: sent.append(text)
+        seen = app.SeenStore()
+
+        with self.assertLogs(app.log, level="INFO") as logs:
+            app.process_all_feeds(object(), "t", "c", seen)
+
+        self.assertTrue(any(item["title"] in text for text in sent))
+        self.assertIn(item["link"], seen)
+        self.assertTrue(
+            any(
+                "[filter] non-news (recap) kept by guard" in line
+                for line in logs.output
+            )
+        )
+        self.assertTrue(
+            any(
+                "non_news=1 non_news_guarded=1" in line
+                for line in logs.output
+            )
+        )
+
+    def test_opinion_without_criticality_is_delivered(self):
+        item = make_item(0)
+        item["title"] = "Acme opinion without score"
+        app.FILTER_NON_NEWS = True
+        self._run_filtered_cycle(
+            [item],
+            [
+                {
+                    "criticality": None,
+                    "kind": "opinion",
+                    "title_ru": "RU",
+                    "summary_ru": "s",
+                    "details_ru": "d",
+                    "duplicate_of": None,
+                    "overlap": "none",
+                    "cross": False,
+                }
+            ],
+        )
+        app.analyze_news = (
+            lambda client, title, summary: "Суть: без оценки."
+        )
+        sent: list[str] = []
+        app.send_telegram_message = lambda token, chat_id, text: sent.append(text)
+        seen = app.SeenStore()
+
+        with self.assertLogs(app.log, level="INFO") as logs:
+            app.process_all_feeds(object(), "t", "c", seen)
+
+        self.assertTrue(any(item["title"] in text for text in sent))
+        self.assertIn(item["link"], seen)
+        self.assertTrue(
+            any(
+                "[filter] non-news (opinion) kept by guard" in line
+                for line in logs.output
+            )
+        )
+        self.assertTrue(
+            any(
+                "non_news=1 non_news_guarded=1" in line
                 for line in logs.output
             )
         )
