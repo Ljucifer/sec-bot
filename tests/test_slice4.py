@@ -7,6 +7,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import httpx2
+
 import app
 
 
@@ -679,7 +681,11 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         fallback_calls: list[str] = []
 
         def api_batch(client, chunk, recent=None):
-            raise app.APIError("insufficient balance", request=None, body=None)
+            raise app.APIError(
+                "insufficient balance",
+                request=httpx2.Request("POST", "https://api.deepseek.com"),
+                body=None,
+            )
 
         def fake_news(client, title, summary):
             fallback_calls.append(title)
