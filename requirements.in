@@ -1,4 +1,4 @@
 # Прямые зависимости приложения. requirements.txt генерируется pip-compile.
 feedparser==6.0.14
-openai==3.42.0
+openai==3.69.1
 requests==2.34.2
