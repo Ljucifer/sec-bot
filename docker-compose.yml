@@ -22,8 +22,8 @@ services:
     # Бот однопоточный; 1 ядро с запасом на сеть и парсинг.
     cpus: 1.0
 
-    # Корневая ФС только для чтения: единственные точки записи — том
-    # seen_urls.json и tmpfs в /tmp (heartbeat, временные файлы).
+    # Корневая ФС только для чтения: единственные точки записи — bind-mount
+    # seen_urls.json, named volume state и tmpfs в /tmp (heartbeat, временные файлы).
     read_only: true
     tmpfs:
       - /tmp:size=16m
@@ -44,6 +44,8 @@ services:
     # Файл должен существовать до запуска, иначе Docker создаст каталог.
     volumes:
       - ./seen_urls.json:/app/seen_urls.json
+      # Владелец 10001:10001 наследуется новым томом из /app/state образа.
+      - sec-bot-state:/app/state
 
     # Ограничиваем рост логов, чтобы диск не забился за месяцы работы.
     logging:
@@ -51,3 +53,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  sec-bot-state:

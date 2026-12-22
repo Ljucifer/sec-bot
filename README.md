@@ -26,8 +26,9 @@ CISA KEV (Known Exploited Vulnerabilities), просит DeepSeek оценить
   Из группы дублей остаётся самая информативная новость. Частичные
   (`partial` — раундапы и follow-up'ы) остаются. `story_dupes`, `story_max`
   и `kev_covered` тоже собирают статистику.
-- **Состояние в памяти** (`_recent_stories`, `_recent_titles`)
-  сбрасывается при рестарте контейнера.
+- **Недавняя память** (`_recent_stories`, `_recent_titles`) хранится в
+  `/app/state/recent.json` в named volume `sec-bot-state` и переживает рестарт;
+  TTL — 24/48 ч, просроченное чистится при загрузке.
 - **KEV ↔ RSS**: если новость покрывает CVE KEV-записи, KEV-строка
   подавляется — новость остаётся.
 
@@ -103,7 +104,7 @@ CISA KEV (Known Exploited Vulnerabilities), просит DeepSeek оценить
 | Разбор RSS | `feedparser` | до `FETCH_DEPTH` (20) записей за `FETCH_WINDOW_HOURS` (24 ч) |
 | CISA KEV | `requests` → JSON | сортировка по `dateAdded`, окно 7 дней, NVD-ссылки |
 | Перевод KEV | `openai` → DeepSeek | отдельный батч JSON; при ошибке — оригиналы |
-| Дедупликация | `seen_urls.json` | уже отправленное и дубли внутри цикла |
+| Дедупликация | `seen_urls.json` + `state/recent.json` | отправленное, недавние заголовки/истории и дубли внутри цикла |
 | Анализ | `openai` SDK → DeepSeek | до `ANALYZE_PER_CYCLE` (20) самых свежих; батчи по 10 в JSON-режиме, поштучный фолбэк при битом ответе |
 | Локализация | `extract_title_ru()` | `TITLE_RU` вырезается из разбора; fallback — оригинал |
 | Классификация | `extract_criticality()` | 5 → 🔴, 4 → 🟡⚠️, 1–3 и без анализа → 🟡 |
@@ -122,10 +123,15 @@ sec-bot/
 ├── requirements-dev.txt # ruff, mypy, types-requests, pip-audit
 ├── Dockerfile          # python:3.11-slim + digest, запуск от непривилегированного bot
 ├── docker-compose.yml  # сервис sec-bot, restart: unless-stopped
-├── seen_urls.json      # история отправленного (монтируется с хоста)
+├── seen_urls.json      # история отправленного (bind-mount с хоста)
 ├── .env                # секреты, в git не попадает
 └── README.md
 ```
+
+`state/recent.json` — не файл репозитория: он живёт в named volume
+`sec-bot-state` и монтируется в `/app/state`. Владелец тома наследуется из
+образа (`10001:10001`), ручной `chown` не нужен. `seen_urls.json` остаётся
+как был, его история не мигрируется.
 
 ---
 
@@ -153,6 +159,10 @@ docker compose restart              # просто новый проход, бе
 
 > `docker compose restart` не перечитывает `.env` и не подхватывает изменения
 > в коде — для этого нужен `up -d --build` / `--force-recreate`.
+
+> Том `sec-bot-state` переживает `up --build` и обычный `down`.
+> `docker compose down -v` удаляет его — recent-память сбросится, но
+> `seen_urls.json` останется; после этого возможны повторы.
 
 ---
 
@@ -270,6 +280,15 @@ KEV-записи уходят в Telegram отдельным сообщение�
   `seen_urls.json.corrupt`, работа продолжается с пустой историей.
   Не-строки в массиве отбрасываются (`skipped N invalid entries`),
   корректные записи сохраняются.
+- **Недавняя память**: `_recent_titles` и `_recent_stories` хранятся в
+  `/app/state/recent.json` (named volume `sec-bot-state`). Формат: `version`,
+  `titles` (`ts`, `title`, `cves`, `key`), `stories` (`ts`, `title`, `cves`);
+  `words` и `advisory` вычисляются при загрузке, поэтому изменения
+  `_story_words` действуют и на старые записи. Перед сохранением и загрузкой
+  применяются TTL (24/48 ч), запись идёт после каждого успешного сообщения в
+  порядке send → seen → remember → state. Нет файла — пустая память; битый
+  переименовывается в `.bad`; ошибка записи — только warning; в `DRY_RUN`
+  state не пишется. SQLite не используется — P1-1 закрыт через JSON.
 - **Дубли-истории** (одна новость на разных сайтах) фильтруются до анализа:
   совпадение CVE или почти идентичный заголовок (`STORY_SIMILARITY`).
   Из группы остаётся самая информативная новость (больше CVE, длиннее
@@ -331,6 +350,7 @@ KEV-записи уходят в Telegram отдельным сообщение�
 ```bash
 cat seen_urls.json                              # что уже отправлено
 echo '[]' > seen_urls.json                      # сбросить историю
+docker compose exec sec-bot cat /app/state/recent.json  # recent-память
 docker compose restart                          # и отправить всё заново
 ```
 
@@ -459,7 +479,7 @@ pip-audit -r requirements.txt     # CVE в зависимостях
 неделю по расписанию; в CI также собирается Docker-образ и проверяются
 `import app`, UID 10001 и read-only `/app/app.py`:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Конфиги — в
-[`pyproject.toml`](pyproject.toml). Тестов — 211 (5 из них — `expectedFailure`,
+[`pyproject.toml`](pyproject.toml). Тестов — 218 (5 из них — `expectedFailure`,
 документирующие известную дыру «вендор + продукт»).
 
 ### Обновление зависимостей
@@ -491,7 +511,8 @@ docker compose logs -f --tail=50
 ```
 
 Бот соберёт, проанализирует и разложит новости по сообщениям, но **не отправит**
-их и **не изменит** `seen_urls.json`. Вместо отправки в лог пишется
+их, **не изменит** `seen_urls.json` и не запишет recent-память. Вместо
+отправки в лог пишется
 `[DRY_RUN] сообщение (N новостей): …` — можно посмотреть формат, объём и
 разбивку до боевого запуска:
 
@@ -557,6 +578,7 @@ watchdog (например, `willfarrell/autoheal`).
 | `[WARN] KEV translation failed` | LLM вернул битый JSON / таймаут | KEV уйдут с оригинальными названиями; проверить ключ и баланс |
 | `[RSS] … collected 0 of 20 in 24 h` | в ленте нет записей за сутки | это норма: лента жива, просто новости старше окна `FETCH_WINDOW_HOURS` |
 | `Не удалось сохранить seen_urls.json` | нет прав на файл | `sudo chown 10001:10001 seen_urls.json` |
+| `Не удалось сохранить recent-память` | нет прав на `/app/state`/том | проверить том; бот продолжит, но после рестарта будут повторы |
 | `[WARN] accounting mismatch` | сбой в отборе/доставке | посмотреть `[cycle]`-строку цикла; сообщить разработчику |
 | `unhealthy` в `docker compose ps` | цикл не завершался > 8 ч | проверить логи: завис LLM или Telegram |
 | `seen_urls: skipped N invalid entries` | в истории были не-строки | ничего: мусор отброшен, валидные записи сохранены |
@@ -588,7 +610,6 @@ Issues и PR приветствуются, но у проекта нет roadmap
 - Включить реальный пропуск дублей (story/KEV) после калибровки порогов.
 - Вынести конфиг (ленты, пороги, промпты) из констант в файл.
 - Разбить `app.py` на модули (`sources`, `state`, `delivery`) — при добавлении NVD.
-- Хранить историю в SQLite — при росте числа лент и источников.
 - Добавить второй канал (например, для «только критичного»).
 
 ---
