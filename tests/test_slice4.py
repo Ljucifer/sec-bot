@@ -1105,6 +1105,67 @@ class LlmConfirmationTests(unittest.TestCase):
         ),
     ]
 
+    # Подтверждённые cross-пары из sec-bot-24h.log (22.12.2026).
+    REAL_LOG_CROSS_PAIRS = [
+        (
+            "ivanti-shutdown",
+            "Ivanti shuts down ITSM cloud services after AI-driven cyberattack",
+            "Ivanti Takes Cloud ITSM Offline After Attackers Use Stolen "
+            "Credentials to Access Microsoft 365",
+        ),
+        (
+            "ivanti-halt",
+            "Ivanti Halts ITSM Cloud in Response to AI-Assisted Cyberattack",
+            "Ivanti Takes Cloud ITSM Offline After Attackers Use Stolen "
+            "Credentials to Access Microsoft 365",
+        ),
+        (
+            "apple-zeroday",
+            "Apple patches MobileBackup zero-day flaw exploited in attacks",
+            "Apple Patches iPhone Zero-Day Vulnerability Suspected of "
+            "Exploitation in Targeted Attacks",
+        ),
+        (
+            "shinyhunters-indictment",
+            "U.S. Unseals ShinyHunters Indictment Over Alleged Hacks of More "
+            "Than 60 Companies",
+            "Alleged ShinyHunters Members Indicted as Murder-for-Hire Details "
+            "Emerge",
+        ),
+        (
+            "yazio-breach",
+            "Hackers Accessed Data of 26.5 Million Yazio Users",
+            "Yazio data breach exposes personal data of 26.5 million users",
+        ),
+    ]
+
+    def test_real_log_cross_pairs_are_confirmed(self):
+        original_titles = app._recent_titles
+        try:
+            now = time.time()
+            for name, first, second in self.REAL_LOG_CROSS_PAIRS:
+                app._recent_titles = [
+                    {
+                        "ts": now,
+                        "title": second,
+                        "cves": set(),
+                        "key": f"https://example.com/{name}",
+                    }
+                ]
+                confirmed, score, shared, entry = app._confirm_cross_duplicate(
+                    first, set()
+                )
+
+                self.assertTrue(
+                    confirmed,
+                    f"{name}: shared={sorted(shared)} jac={score:.3f}",
+                )
+                self.assertIsNotNone(entry)
+                self.assertEqual(entry["title"], second)
+                self.assertGreaterEqual(len(shared), 1)
+        finally:
+            app._recent_titles = original_titles
+
     def test_historical_pairs_are_confirmed(self):
         for name, first, second in self.TRUE_PAIRS:
             with self.subTest(name=name):
