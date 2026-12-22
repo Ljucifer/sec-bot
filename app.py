@@ -24,6 +24,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -85,8 +86,8 @@ BATCH_ANALYSIS_PROMPT = (
     "details_ru — детали, 2-3 предложения; "
     "duplicate_of — номер более ранней новости из текущего списка, если она "
     "описывает то же событие, иначе null; "
-    "seen_before — true, если новость повторяет любую из ранее отправленных "
-    "(блок «Ранее отправлено»), иначе false; "
+    "seen_index — номер [R0], [R1]… из блока «Ранее отправлено», если новость "
+    "повторяет её, иначе null; "
     "Сравнивай смысл: перефразированный заголовок об одном событии — это повтор; "
     "совпадение только вендора или общей темы (патчи, утечка) — не повтор. "
     "Разные продукты или вендоры — разные события, даже если формулировка "
@@ -162,10 +163,6 @@ KEV_WINDOW_DAYS = 7
 RECENT_TITLES_TTL = 24 * 60 * 60
 RECENT_TITLES_LIMIT = 60
 _recent_titles: list[dict] = []
-
-# Заголовки, которые ленты вернули за цикл до window/seen-фильтров:
-# key (нормализованный URL) -> title. Основа частот для подтверждения дублей.
-_freq_corpus: dict[str, str] = {}
 
 # Детект дублей-историй: совпадение CVE или почти идентичный заголовок (48 ч).
 STORY_TTL_SECONDS = 48 * 60 * 60
@@ -311,8 +308,6 @@ TRANSLATION_SEPARATOR = " · "
 
 # Максимальная длина заголовка в сообщении (защита от слишком длинных).
 MAX_TITLE_LENGTH = 200
-# Длина заголовка в диагностическом логе recent/batch titles.
-LOG_TITLE_LIMIT = 120
 
 # Ограничения строк KEV: название, перевод и описание режем по границе слова.
 KEV_NAME_LIMIT = 150
@@ -684,11 +679,8 @@ def fetch_feed_news(
 
     news: list[dict] = []
     for entry in candidates:
-        # Корпус частот: все заголовки ленты до window/seen-фильтров.
-        # Уникальность — по нормализованному URL (news_key), не по заголовку.
         title = clean_text(entry.get("title") or "Без заголовка")
         link = entry.get("link") or ""
-        _freq_corpus.setdefault(news_key({"title": title, "link": link}), title)
 
         published = entry_published(entry)
         if published is not None and published < cutoff:
@@ -771,7 +763,11 @@ def item_cves(item: dict) -> set[str]:
 
 def _story_words(title: str) -> set[str]:
     """Значимые слова заголовка: без стоп-слов; числа тоже важны (версии)."""
-    words = re.findall(r"[a-z0-9]+", title.lower())
+    normalized = unicodedata.normalize("NFKD", title.lower())
+    normalized = "".join(
+        char for char in normalized if not unicodedata.combining(char)
+    )
+    words = re.findall(r"[a-z0-9]+", normalized)
     return {
         word
         for word in words
@@ -861,13 +857,16 @@ def _prune_recent_titles(now: float) -> None:
     ]
 
 
-def recent_titles_snapshot() -> list[str]:
-    """Последние заголовки для промпта: свежие первыми, не больше лимита."""
+def recent_entries_snapshot() -> list[dict]:
+    """Заголовки для промпта: свежие первыми, не больше лимита."""
     now = time.time()
     _prune_recent_titles(now)
-    titles = [entry["title"] for entry in _recent_titles[-RECENT_TITLES_LIMIT:]]
-    titles.reverse()
-    return titles
+    return list(reversed(_recent_titles[-RECENT_TITLES_LIMIT:]))
+
+
+def recent_titles_snapshot() -> list[str]:
+    """Последние заголовки для промпта: свежие первыми, не больше лимита."""
+    return [str(entry.get("title") or "") for entry in recent_entries_snapshot()]
 
 
 def remember_titles(items: list[dict]) -> None:
@@ -896,19 +895,6 @@ def recent_cves_snapshot() -> set[str]:
     return {cve for entry in _recent_titles for cve in entry.get("cves", set())}
 
 
-def _best_recent_match(title: str, recent: list[str]) -> str:
-    """Ближайший по словам старый заголовок — только для лога."""
-    words = _story_words(title)
-    best = ""
-    best_score = 0.0
-    for old in recent:
-        score = _story_similarity(words, _story_words(old))
-        if score > best_score:
-            best = old
-            best_score = score
-    return best or "—"
-
-
 def _story_similarity(words: set[str], other: set[str]) -> float:
     """Сходство заголовков по Jaccard; короткие наборы не сравниваем."""
     if len(words) < 3 or len(other) < 3:
@@ -931,68 +917,16 @@ def _distinctive_words(title: str) -> set[str]:
     }
 
 
-def _log_title(title: str) -> str:
-    """Заголовок для диагностического лога: без |, не длиннее 120 символов."""
-    return str(title).replace("|", "/")[:LOG_TITLE_LIMIT]
-
-
 def _entry_key(entry: dict | None) -> str:
-    """Ключ записи (нормализованный URL) для исключения пары из частот."""
+    """Ключ записи (нормализованный URL) для пометки в seen."""
     if not entry:
         return ""
     return str(entry.get("key") or news_key(entry))
 
 
-def _log_freq_corpus() -> None:
-    """Логирует корпус частот частями по 20 заголовков (драйвер режет 16 КБ)."""
-    entries = list(_freq_corpus.items())
-    total = len(entries)
-    if not entries:
-        log.info("[dedup] freq corpus (0) part 1/1: —")
-        return
-
-    part_size = 20
-    total_parts = (total + part_size - 1) // part_size
-    for part_number, start in enumerate(range(0, total, part_size), start=1):
-        titles = " | ".join(
-            _log_title(title)
-            for _key, title in entries[start : start + part_size]
-        )
-        log.info(
-            "[dedup] freq corpus (%d) part %d/%d: %s",
-            total,
-            part_number,
-            total_parts,
-            titles,
-        )
-
-
-def _shared_word_frequencies(
-    shared: set[str],
-    corpus: dict[str, str],
-    excluded_keys: set[str],
-) -> dict[str, int]:
-    """Частоты общих отличительных слов в корпусе без ключей пары."""
-    titles = [
-        title for key, title in corpus.items() if key not in excluded_keys
-    ]
-    words = [_distinctive_words(title) for title in titles]
-    return {
-        word: sum(1 for title_words in words if word in title_words)
-        for word in shared
-    }
-
-
-def _format_shared_frequencies(
-    shared: set[str],
-    frequencies: dict[str, int],
-) -> str:
-    """Строка shared=слово(частота),... для лога или прочерк."""
-    if not shared:
-        return "—"
-    return ",".join(
-        f"{word}({frequencies.get(word, 0)})" for word in sorted(shared)
-    )
+def _format_shared_words(shared: set[str]) -> str:
+    """Список общих отличительных слов для лога или прочерк."""
+    return ",".join(sorted(shared)) if shared else "—"
 
 
 def _confirm_llm_duplicate(
@@ -1011,6 +945,9 @@ def _confirm_llm_duplicate(
         return False, score, shared
     if item_cves & pair_cves:
         return True, score, shared
+    if _is_advisory_title(item_title) or _is_advisory_title(pair_title):
+        # Шаблонные ZDI-заголовки похожи словами, но без общего CVE — не дубль.
+        return False, score, shared
     confirmed = len(shared) >= 2 or (
         len(shared) >= 1 and score >= LLM_CONFIRM_SIMILARITY
     )
@@ -1020,47 +957,17 @@ def _confirm_llm_duplicate(
 def _confirm_cross_duplicate(
     item_title: str,
     item_cves: set[str],
-) -> tuple[bool, float, set[str], dict | None]:
-    """Ищет подтверждение cross-дубля среди всех записей _recent_titles.
-
-    Сначала записи с общим CVE, затем остальные; побеждает первая
-    подтверждённая. Если подтверждений нет, возвращает лучшую запись по
-    числу общих отличительных слов (при равенстве — по Jaccard) для лога.
-    Возвращает (подтверждён, Jaccard, общие отличительные слова, запись).
-    """
-    now = time.time()
-    _prune_recent_titles(now)
-
-    with_cve: list[dict] = []
-    others: list[dict] = []
-    for entry in _recent_titles:
-        if item_cves and (entry.get("cves") or set()) & item_cves:
-            with_cve.append(entry)
-        else:
-            others.append(entry)
-
-    best_entry: dict | None = None
-    best_score = 0.0
-    best_shared: set[str] = set()
-    for entry in with_cve + others:
-        confirmed, score, shared = _confirm_llm_duplicate(
-            item_cves,
-            item_title,
-            str(entry.get("title") or ""),
-            set(entry.get("cves") or set()),
-        )
-        if confirmed:
-            return True, score, shared, entry
-        if (
-            best_entry is None
-            or len(shared) > len(best_shared)
-            or (len(shared) == len(best_shared) and score > best_score)
-        ):
-            best_entry = entry
-            best_score = score
-            best_shared = shared
-
-    return False, best_score, best_shared, best_entry
+    recent_entry: dict | None,
+) -> tuple[bool, float, set[str]]:
+    """Подтверждает cross-дубль только против выбранной записи seen_index."""
+    if not recent_entry:
+        return False, 0.0, set()
+    return _confirm_llm_duplicate(
+        item_cves,
+        item_title,
+        str(recent_entry.get("title") or ""),
+        set(recent_entry.get("cves") or set()),
+    )
 
 
 def best_story_match(
@@ -1437,14 +1344,9 @@ def _parse_batch_response(raw: str, count: int) -> list[dict | None] | None:
             criticality = max(1, min(5, criticality))
 
         duplicate_of = entry.get("duplicate_of")
-        seen_before = entry.get("seen_before") is True
-        if (
-            isinstance(duplicate_of, int)
-            and not isinstance(duplicate_of, bool)
-            and duplicate_of < 0
-        ):
-            # Отрицательный индекс — тоже «уже отправлено» (страховка).
-            seen_before = True
+        seen_index = entry.get("seen_index")
+        if isinstance(seen_index, bool) or not isinstance(seen_index, int):
+            seen_index = None
         if (
             isinstance(duplicate_of, bool)
             or not isinstance(duplicate_of, int)
@@ -1458,14 +1360,15 @@ def _parse_batch_response(raw: str, count: int) -> list[dict | None] | None:
             value = entry.get(key)
             fields[key] = value.strip() if isinstance(value, str) else ""
 
+        seen = seen_index is not None
         overlap = entry.get("overlap")
         if isinstance(overlap, str) and overlap.strip().lower() in {"full", "partial"}:
             overlap = overlap.strip().lower()
-        elif duplicate_of is not None or seen_before:
+        elif duplicate_of is not None or seen:
             overlap = "partial"
         else:
             overlap = "none"
-        if duplicate_of is None and not seen_before:
+        if duplicate_of is None and not seen:
             overlap = "none"
 
         parsed[index] = {
@@ -1473,7 +1376,7 @@ def _parse_batch_response(raw: str, count: int) -> list[dict | None] | None:
             "kind": _normalize_kind(entry.get("kind")),
             "duplicate_of": duplicate_of,
             "overlap": overlap,
-            "cross": seen_before,
+            "seen_index": seen_index,
             **fields,
         }
 
@@ -1510,9 +1413,12 @@ def analyze_batch(
     user_blocks = []
     if recent_titles:
         user_blocks.append(
-            "Ранее уже отправлено (если новость описывает то же событие, "
-            "что любая из этих, поставь seen_before: true):\n"
-            + "\n".join(recent_titles)
+            "Ранее уже отправлено (если новость повторяет одну из этих, "
+            "укажи её номер в seen_index; [R0] → 0, [R1] → 1, ...):\n"
+            + "\n".join(
+                f"[R{index}] {title}"
+                for index, title in enumerate(recent_titles)
+            )
         )
     user_blocks.append("\n\n".join(numbered))
 
@@ -1910,39 +1816,11 @@ def analyze_candidates(
     unanalyzed: list[dict] = []
     failed_analyses = 0
     unconfirmed = 0
-    _log_freq_corpus()
-    recent = recent_titles_snapshot()
-    recent_entries = list(_recent_titles)
-    log.info(
-        "[dedup] recent titles (%d): %s",
-        len(recent_entries),
-        " | ".join(
-            _log_title(str(entry.get("title") or ""))
-            for entry in reversed(recent_entries)
-        )
-        or "—",
-    )
-    overflow = ordered[ANALYZE_PER_CYCLE:]
-    log.info(
-        "[dedup] overflow titles (%d): %s",
-        len(overflow),
-        " | ".join(
-            _log_title(str(item.get("title") or "")) for item in overflow
-        )
-        or "—",
-    )
+    recent_entries = recent_entries_snapshot()
+    recent = [str(entry.get("title") or "") for entry in recent_entries]
 
     for start in range(0, len(budget), ANALYSIS_BATCH_SIZE):
         chunk = budget[start : start + ANALYSIS_BATCH_SIZE]
-        log.info(
-            "[dedup] batch titles (#%d): %s",
-            start,
-            " | ".join(
-                f"[{index}] {_log_title(str(item.get('title') or ''))}"
-                for index, item in enumerate(chunk)
-            )
-            or "—",
-        )
 
         try:
             entries = analyze_batch(client, chunk, recent)
@@ -1980,40 +1858,53 @@ def analyze_candidates(
 
             duplicate_of = entry["duplicate_of"] if entry else None
             overlap = entry["overlap"] if entry else "none"
-            cross = bool(entry.get("cross")) if entry else False
+            seen_index = entry.get("seen_index") if entry else None
+            cross = False
+            recent_entry = None
             duplicate_key = None
             if duplicate_of is not None and 0 <= duplicate_of < len(chunk):
                 duplicate_key = chunk[duplicate_of].get("key")
 
+            if seen_index is not None:
+                if (
+                    isinstance(seen_index, int)
+                    and not isinstance(seen_index, bool)
+                    and 0 <= seen_index < len(recent_entries)
+                ):
+                    cross = True
+                    recent_entry = recent_entries[seen_index]
+                else:
+                    log.info(
+                        "[dedup] LLM unconfirmed (invalid seen_index %s): "
+                        "%s ≈ — | shared=—",
+                        seen_index,
+                        item.get("title"),
+                    )
+                    unconfirmed += 1
+                    seen_index = None
+                    overlap = "none"
+                    duplicate_of = None
+                    duplicate_key = None
+
             cves_now = item_cves(item) | extract_cves(str(analysis))
 
-            if cross and overlap == "full":
-                confirmed, score, shared, recent_entry = _confirm_cross_duplicate(
-                    str(item.get("title") or ""), cves_now
+            if cross and overlap == "full" and recent_entry is not None:
+                confirmed, score, shared = _confirm_cross_duplicate(
+                    str(item.get("title") or ""), cves_now, recent_entry
                 )
-                pair_title = str((recent_entry or {}).get("title") or "")
-                excluded_keys = {
-                    key
-                    for key in (
-                        _entry_key(item),
-                        _entry_key(recent_entry),
-                    )
-                    if key
-                }
-                frequencies = _shared_word_frequencies(
-                    shared, _freq_corpus, excluded_keys
-                )
-                shared_text = _format_shared_frequencies(shared, frequencies)
+                pair_title = str(recent_entry.get("title") or "")
+                shared_text = _format_shared_words(shared)
                 if not confirmed:
                     log.info(
                         "[dedup] LLM unconfirmed (%.2f): %s ≈ %s | shared=%s",
                         score,
                         item.get("title"),
-                        pair_title or "—",
+                        pair_title,
                         shared_text,
                     )
                     unconfirmed += 1
                     cross = False
+                    seen_index = None
                     overlap = "none"
                     duplicate_of = None
                     duplicate_key = None
@@ -2022,7 +1913,7 @@ def analyze_candidates(
                         "[dedup] LLM cross %s: %s ≈ %s | shared=%s",
                         overlap,
                         item.get("title"),
-                        pair_title or "—",
+                        pair_title,
                         shared_text,
                     )
             elif (
@@ -2038,18 +1929,7 @@ def analyze_candidates(
                     str(pair_item.get("title") or ""),
                     _entry_cves(pair_item, pair_entry),
                 )
-                excluded_keys = {
-                    key
-                    for key in (
-                        _entry_key(item),
-                        _entry_key(pair_item),
-                    )
-                    if key
-                }
-                frequencies = _shared_word_frequencies(
-                    shared, _freq_corpus, excluded_keys
-                )
-                shared_text = _format_shared_frequencies(shared, frequencies)
+                shared_text = _format_shared_words(shared)
                 if not confirmed:
                     log.info(
                         "[dedup] LLM unconfirmed (%.2f): %s ≈ %s | shared=%s",
@@ -2072,12 +1952,12 @@ def analyze_candidates(
                         pair_item.get("title"),
                         shared_text,
                     )
-            elif cross:
+            elif cross and recent_entry is not None:
                 log.info(
                     "[dedup] LLM cross %s: %s ≈ %s",
                     overlap,
                     item.get("title"),
-                    _best_recent_match(str(item.get("title") or ""), recent),
+                    recent_entry.get("title"),
                 )
             elif duplicate_of is not None and 0 <= duplicate_of < offset:
                 log.info(
@@ -2098,6 +1978,7 @@ def analyze_candidates(
                     "title_ru": title_ru,
                     "criticality": extract_criticality(clean_analysis),
                     "kind": kind,
+                    "seen_index": seen_index,
                     "duplicate_of": duplicate_of,
                     "duplicate_key": duplicate_key,
                     "overlap": overlap,
@@ -2536,8 +2417,6 @@ def collect_sources(seen_urls: SeenStore) -> tuple[list[dict], list[dict], int]:
     Возвращает (rss_items, kev_articles, window_dropped). Ошибка одной ленты
     не прерывает сбор; KEV-записи уже отфильтрованы по seen_urls.
     """
-    global _freq_corpus
-    _freq_corpus = {}
     rss_items: list[dict] = []
     window_dropped = 0
 
@@ -2833,7 +2712,7 @@ def process_all_feeds(
 
     log.info(
         "[cycle] collected=%d kev=%d rss_new=%d window_dropped=%d "
-        "dup_seen=%d dup_cycle=%d analyzed=%d ru_missing=%d freq_corpus=%d "
+        "dup_seen=%d dup_cycle=%d analyzed=%d ru_missing=%d "
         "llm_unconfirmed=%d non_news=%d non_news_guarded=%d "
         "story_dupes=%d story_max=%.2f "
         "kev_covered=%d cve_skipped=%d full_dupes=%d partial_dupes=%d "
@@ -2847,7 +2726,6 @@ def process_all_feeds(
         dup_cycle,
         len(analyzed),
         ru_missing,
-        len(_freq_corpus),
         llm_unconfirmed,
         non_news,
         non_news_guarded,

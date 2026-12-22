@@ -45,11 +45,15 @@ def entry(
     summary="S",
     details="D",
     overlap=None,
-    seen_before=False,
+    seen_index=None,
     kind="news",
 ):
     if overlap is None:
-        overlap = "full" if duplicate_of is not None else "none"
+        overlap = (
+            "full"
+            if duplicate_of is not None or seen_index is not None
+            else "none"
+        )
     return {
         "i": index,
         "criticality": criticality,
@@ -59,7 +63,7 @@ def entry(
         "details_ru": details,
         "duplicate_of": duplicate_of,
         "overlap": overlap,
-        "seen_before": seen_before,
+        "seen_index": seen_index,
     }
 
 
@@ -167,20 +171,22 @@ class BatchParseTests(unittest.TestCase):
         self.assertEqual(parsed[3]["overlap"], "partial")
         self.assertEqual(parsed[4]["overlap"], "partial")
 
-    def test_negative_duplicate_means_seen_before(self):
+    def test_negative_duplicate_is_ignored(self):
         raw = json.dumps({"items": [entry(0, duplicate_of=-1)]})
 
         parsed = app._parse_batch_response(raw, 1)
 
         self.assertIsNone(parsed[0]["duplicate_of"])
-        self.assertTrue(parsed[0]["cross"])
+        self.assertIsNone(parsed[0]["seen_index"])
 
-    def test_seen_before_flag(self):
-        raw = json.dumps({"items": [entry(0, seen_before=True, overlap="full")]})
+    def test_seen_index_parsed(self):
+        raw = json.dumps(
+            {"items": [entry(0, seen_index=0, overlap="full")]}
+        )
 
         parsed = app._parse_batch_response(raw, 1)
 
-        self.assertTrue(parsed[0]["cross"])
+        self.assertEqual(parsed[0]["seen_index"], 0)
         self.assertEqual(parsed[0]["overlap"], "full")
 
     def test_non_dict_entries_ignored(self):
@@ -216,8 +222,9 @@ class AnalyzeBatchTests(unittest.TestCase):
 
         user = calls[0]["messages"][1]["content"]
         self.assertIn("Ранее уже отправлено", user)
-        self.assertIn("seen_before: true", user)
-        self.assertIn("Old story one", user)
+        self.assertIn("[R0] Old story one", user)
+        self.assertIn("seen_index", user)
+        self.assertNotIn("seen_before", user)
 
     def test_requests_json_mode(self):
         calls = []
@@ -268,13 +275,6 @@ class AnalyzeNewsTests(unittest.TestCase):
 
 
 class AnalyzeCandidatesBatchTests(unittest.TestCase):
-    def setUp(self):
-        self._freq_corpus_original = app._freq_corpus
-        app._freq_corpus = {}
-
-    def tearDown(self):
-        app._freq_corpus = self._freq_corpus_original
-
     def test_uses_batch_and_keeps_duplicate_links(self):
         items = [make_item(index) for index in range(25)]
         for item in items:
@@ -348,12 +348,12 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
                 "details_ru": "d",
                 "duplicate_of": None,
                 "overlap": "full",
-                "cross": True,
+                "seen_index": 1,
             }
             for _ in chunk
         ]
 
-    def test_cross_confirmation_uses_any_recent_entry(self):
+    def test_cross_confirmation_uses_seen_index(self):
         original_titles = app._recent_titles
         app._recent_titles = [
             {
@@ -380,14 +380,6 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
             "Hackers Exploit Two Acronis Backup Plugin Flaws in Critical Attacks"
         )
         item["key"] = "https://e.com/0"
-        app._freq_corpus = {
-            "https://e.com/0": item["title"],
-            "https://e.com/acronis-pair": "Acronis Backup Plugin Bug Exploited",
-            "https://e.com/acronis-extra": "Acronis Cloud Backup Update",
-            "https://e.com/distractor": (
-                "Hackers Exploit Critical Flaws in Attacks Targeting Servers"
-            ),
-        }
         records: list[str] = []
         handler = logging.Handler()
         handler.emit = lambda record: records.append(record.getMessage())
@@ -423,22 +415,22 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         )
         self.assertTrue(
             any(
-                "shared=acronis(1),backup(1),plugin(0)" in record
+                "shared=acronis,backup,plugin" in record
                 for record in records
             )
         )
 
-    def test_cross_unconfirmed_uses_best_shared_words(self):
+    def test_cross_unconfirmed_uses_seen_index(self):
         original_titles = app._recent_titles
         app._recent_titles = [
             {
                 "ts": time.time(),
-                "title": "Hackers Exploit Critical Flaws in Attacks Targeting Servers",
+                "title": "Acronis Newsletter Data Breach Exposes Customers",
                 "cves": set(),
             },
             {
                 "ts": time.time(),
-                "title": "Acronis Newsletter Data Breach Exposes Customers",
+                "title": "Hackers Exploit Critical Flaws in Attacks Targeting Servers",
                 "cves": set(),
             },
         ]
@@ -473,96 +465,12 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         )
         self.assertTrue(any("shared=acronis" in record for record in records))
 
-    def test_diagnostic_snapshot_logs(self):
-        original_titles = app._recent_titles
-        long_title = "A|B " + "C" * 200
-        app._recent_titles = [
-            {"ts": time.time(), "title": "First|Recent", "cves": set()},
-            {"ts": time.time(), "title": long_title, "cves": set()},
-        ]
-        item = make_item(0)
-        item["title"] = "Batch|Title"
-
-        def fake_batch(client, chunk, recent=None):
-            return [
-                {
-                    "criticality": 3,
-                    "title_ru": "RU",
-                    "summary_ru": "s",
-                    "details_ru": "d",
-                    "duplicate_of": None,
-                    "overlap": "none",
-                    "cross": False,
-                }
-                for _ in chunk
-            ]
-
-        records: list[str] = []
-        handler = logging.Handler()
-        handler.emit = lambda record: records.append(record.getMessage())
-        old_level = app.log.level
-        app.log.setLevel(logging.INFO)
-        app.log.addHandler(handler)
-        original = app.analyze_batch
-        app.analyze_batch = fake_batch
-        try:
-            app.analyze_candidates([item], object())
-        finally:
-            app.analyze_batch = original
-            app.log.removeHandler(handler)
-            app.log.setLevel(old_level)
-            app._recent_titles = original_titles
-
-        joined = "\n".join(records)
-        self.assertIn("[dedup] recent titles (2): ", joined)
-        self.assertIn("First/Recent", joined)
-        self.assertIn("A/B " + "C" * 116, joined)
-        self.assertNotIn("A|B", joined)
-        self.assertNotIn("C" * 117, joined)
-        self.assertIn("[dedup] batch titles (#0): [0] Batch/Title", joined)
-        self.assertIn("[dedup] overflow titles (0): —", joined)
-
-    def test_overflow_titles_logged(self):
-        original_titles = app._recent_titles
-        app._recent_titles = []
-        items = [
-            make_item(index) for index in range(app.ANALYZE_PER_CYCLE + 1)
-        ]
-
-        def fake_batch(client, chunk, recent=None):
-            return [entry(index) for index in range(len(chunk))]
-
-        records: list[str] = []
-        handler = logging.Handler()
-        handler.emit = lambda record: records.append(record.getMessage())
-        old_level = app.log.level
-        app.log.setLevel(logging.INFO)
-        app.log.addHandler(handler)
-        original = app.analyze_batch
-        app.analyze_batch = fake_batch
-        try:
-            app.analyze_candidates(items, object())
-        finally:
-            app.analyze_batch = original
-            app.log.removeHandler(handler)
-            app.log.setLevel(old_level)
-            app._recent_titles = original_titles
-
-        self.assertIn(
-            "[dedup] overflow titles (1): News #0", "\n".join(records)
-        )
-
-    def test_unconfirmed_full_logs_shared_frequency(self):
+    def test_unconfirmed_full_logs_shared_words(self):
         original_titles = app._recent_titles
         app._recent_titles = []
         items = [make_item(0), make_item(1)]
         items[0]["title"] = "Acronis Backup Tool"
         items[1]["title"] = "Acronis Cloud Service"
-        app._freq_corpus = {
-            "https://e.com/0": items[0]["title"],
-            "https://e.com/1": items[1]["title"],
-            "https://e.com/extra": "Acronis Other Product",
-        }
 
         def fake_batch(client, chunk, recent=None):
             return [entry(0), entry(1, duplicate_of=0)]
@@ -587,22 +495,17 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         self.assertEqual(unconfirmed, 1)
         self.assertTrue(
             any(
-                "LLM unconfirmed" in record and "shared=acronis(1)" in record
+                "LLM unconfirmed" in record and "shared=acronis" in record
                 for record in records
             )
         )
 
-    def test_confirmed_full_logs_shared_frequency(self):
+    def test_confirmed_full_logs_shared_words(self):
         original_titles = app._recent_titles
         app._recent_titles = []
         items = [make_item(0), make_item(1)]
         items[0]["title"] = "Acronis Backup Tool CVE-2026-1111"
         items[1]["title"] = "Acronis Cloud Service CVE-2026-1111"
-        app._freq_corpus = {
-            "https://e.com/0": items[0]["title"],
-            "https://e.com/1": items[1]["title"],
-            "https://e.com/extra": "Acronis Other Product",
-        }
 
         def fake_batch(client, chunk, recent=None):
             return [entry(0), entry(1, duplicate_of=0)]
@@ -626,7 +529,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
         self.assertEqual(len(analyzed), 2)
         self.assertTrue(
             any(
-                "LLM full" in record and "shared=acronis(1)" in record
+                "LLM full" in record and "shared=acronis" in record
                 for record in records
             )
         )
@@ -794,7 +697,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
                     "details_ru": "d",
                     "duplicate_of": None,
                     "overlap": "full",
-                    "cross": True,
+                    "seen_index": 0,
                 }
             ]
 
@@ -829,7 +732,7 @@ class AnalyzeCandidatesBatchTests(unittest.TestCase):
                     "details_ru": "d",
                     "duplicate_of": None,
                     "overlap": "full",
-                    "cross": True,
+                    "seen_index": 0,
                 }
             ]
 
@@ -1139,32 +1042,193 @@ class LlmConfirmationTests(unittest.TestCase):
         ),
     ]
 
+    @staticmethod
+    def _batch_with_seen_index(seen_index, overlap="full"):
+        def fake_batch(client, chunk, recent=None):
+            return [
+                {
+                    "criticality": 4,
+                    "kind": "news",
+                    "title_ru": "RU",
+                    "summary_ru": "s",
+                    "details_ru": "d",
+                    "duplicate_of": None,
+                    "overlap": overlap,
+                    "seen_index": seen_index,
+                }
+                for _ in chunk
+            ]
+
+        return fake_batch
+
     def test_real_log_cross_pairs_are_confirmed(self):
         original_titles = app._recent_titles
+        original_batch = app.analyze_batch
+        now = time.time()
         try:
-            now = time.time()
+            app.analyze_batch = self._batch_with_seen_index(1)
             for name, first, second in self.REAL_LOG_CROSS_PAIRS:
                 app._recent_titles = [
+                    {"ts": now, "title": second, "cves": set()},
                     {
                         "ts": now,
-                        "title": second,
+                        "title": "Gardening tips for the spring season",
                         "cves": set(),
-                        "key": f"https://example.com/{name}",
-                    }
+                    },
                 ]
-                confirmed, score, shared, entry = app._confirm_cross_duplicate(
-                    first, set()
+                item = make_item(0)
+                item["title"] = first
+
+                analyzed, _, _, unconfirmed = app.analyze_candidates(
+                    [item], object()
                 )
 
                 self.assertTrue(
-                    confirmed,
-                    f"{name}: shared={sorted(shared)} jac={score:.3f}",
+                    analyzed[0]["cross_duplicate"], f"{name}: не подтвердилась"
                 )
-                self.assertIsNotNone(entry)
-                self.assertEqual(entry["title"], second)
-                self.assertGreaterEqual(len(shared), 1)
+                self.assertEqual(unconfirmed, 0, name)
         finally:
+            app.analyze_batch = original_batch
             app._recent_titles = original_titles
+
+    def test_wrong_seen_index_does_not_drop(self):
+        original_titles = app._recent_titles
+        original_batch = app.analyze_batch
+        now = time.time()
+        item = make_item(0)
+        item["title"] = "Hackers Accessed Data of 26.5 Million Yazio Users"
+        app._recent_titles = [
+            {"ts": now, "title": item["title"], "cves": set()},
+            {
+                "ts": now,
+                "title": "Gardening tips for the spring season",
+                "cves": set(),
+            },
+        ]
+        app.analyze_batch = self._batch_with_seen_index(0)
+        try:
+            analyzed, _, _, unconfirmed = app.analyze_candidates(
+                [item], object()
+            )
+        finally:
+            app.analyze_batch = original_batch
+            app._recent_titles = original_titles
+
+        self.assertFalse(analyzed[0]["cross_duplicate"])
+        self.assertEqual(unconfirmed, 1)
+
+    def test_invalid_seen_index_keeps_item(self):
+        original_titles = app._recent_titles
+        original_batch = app.analyze_batch
+        original_level = app.log.level
+        now = time.time()
+        item = make_item(0)
+        item["title"] = "Hackers Accessed Data of 26.5 Million Yazio Users"
+        app._recent_titles = [
+            {"ts": now, "title": item["title"], "cves": set()},
+        ]
+        app.analyze_batch = self._batch_with_seen_index(99)
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
+        try:
+            analyzed, _, _, unconfirmed = app.analyze_candidates(
+                [item], object()
+            )
+        finally:
+            app.analyze_batch = original_batch
+            app._recent_titles = original_titles
+            app.log.removeHandler(handler)
+            app.log.setLevel(original_level)
+
+        self.assertFalse(analyzed[0]["cross_duplicate"])
+        self.assertEqual(unconfirmed, 1)
+        self.assertTrue(
+            any(
+                "LLM unconfirmed (invalid seen_index 99)" in record
+                for record in records
+            )
+        )
+
+    def test_cross_partial_log_uses_seen_index(self):
+        original_titles = app._recent_titles
+        original_batch = app.analyze_batch
+        original_level = app.log.level
+        now = time.time()
+        item = make_item(0)
+        item["title"] = (
+            "US Charges Two Suspected ShinyHunters Hackers Held in France"
+        )
+        app._recent_titles = [
+            {
+                "ts": now,
+                "title": "Alleged ShinyHunters Members Indicted as "
+                "Murder-for-Hire Details Emerge",
+                "cves": set(),
+            },
+            {
+                "ts": now,
+                "title": "Suspected Silver Fox Hackers Target Belarus With "
+                "ValleyRAT in Telegram Phishing Attacks",
+                "cves": set(),
+            },
+        ]
+        app.analyze_batch = self._batch_with_seen_index(1, overlap="partial")
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        app.log.setLevel(logging.INFO)
+        app.log.addHandler(handler)
+        try:
+            analyzed, _, _, _ = app.analyze_candidates([item], object())
+        finally:
+            app.analyze_batch = original_batch
+            app._recent_titles = original_titles
+            app.log.removeHandler(handler)
+            app.log.setLevel(original_level)
+
+        self.assertEqual(analyzed[0]["overlap"], "partial")
+        self.assertTrue(
+            any(
+                "LLM cross partial" in record
+                and "Alleged ShinyHunters Members Indicted" in record
+                for record in records
+            )
+        )
+        self.assertFalse(
+            any(
+                "LLM cross partial" in record and "Silver Fox" in record
+                for record in records
+            )
+        )
+
+    def test_advisory_titles_confirm_only_by_common_cve(self):
+        first = (
+            "ZDI-26-1283: VMware Workstation vmware-authd Link Following "
+            "Local Privilege Escalation Vulnerability"
+        )
+        second = (
+            "ZDI-26-1282: VMware Workstation HGFS Link Following Local "
+            "Privilege Escalation Vulnerability"
+        )
+
+        confirmed, _score, _shared = app._confirm_llm_duplicate(
+            set(), first, second, set()
+        )
+        confirmed_common_cve, _score, _shared = app._confirm_llm_duplicate(
+            {"CVE-2026-1111"}, first, second, {"CVE-2026-1111"}
+        )
+
+        self.assertFalse(confirmed)
+        self.assertTrue(confirmed_common_cve)
+
+    def test_story_words_normalize_diacritics(self):
+        self.assertEqual(
+            app._story_words("Nestlé"), app._story_words("Nestle")
+        )
+        self.assertIn("nestle", app._distinctive_words("Nestlé"))
 
     def test_historical_pairs_are_confirmed(self):
         for name, first, second in self.TRUE_PAIRS:
@@ -1357,8 +1421,8 @@ class LlmConfirmationTests(unittest.TestCase):
         )
 
     # Известная дыра: >=2 общих отличительных пропускают пары
-    # «вендор + продукт». После введения частотного порога снять
-    # @expectedFailure с пяти тестов ниже.
+    # «вендор + продукт». Частотный порог N отменён, поэтому
+    # @expectedFailure с пяти тестов ниже не снимаем.
 
     @unittest.expectedFailure
     def test_vendor_product_microsoft(self):
