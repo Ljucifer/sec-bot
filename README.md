@@ -117,8 +117,10 @@ CISA KEV (Known Exploited Vulnerabilities), просит DeepSeek оценить
 ```
 sec-bot/
 ├── app.py              # вся логика: RSS + KEV → LLM → Telegram
-├── requirements.txt    # feedparser, requests, openai
-├── Dockerfile          # python:3.11-slim, запуск от непривилегированного bot
+├── requirements.in     # прямые зависимости
+├── requirements.txt    # lock-файл с хешами (pip-compile)
+├── requirements-dev.txt # ruff, mypy, types-requests, pip-audit
+├── Dockerfile          # python:3.11-slim + digest, запуск от непривилегированного bot
 ├── docker-compose.yml  # сервис sec-bot, restart: unless-stopped
 ├── seen_urls.json      # история отправленного (монтируется с хоста)
 ├── .env                # секреты, в git не попадает
@@ -431,7 +433,7 @@ docker compose restart                          # и отправить всё �
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+pip install --require-hashes -r requirements.txt
 
 set -a; . ./.env; set +a      # экспортировать переменные из .env
 python app.py
@@ -444,17 +446,40 @@ python app.py
 ## Разработка
 
 ```bash
-pip install -r requirements.txt ruff mypy types-requests
+pip install --require-hashes -r requirements.txt
+pip install -r requirements-dev.txt
 
 ruff check .                      # линтер
 mypy app.py                       # проверка типов
 python -m unittest discover -s tests -v
+pip-audit -r requirements.txt     # CVE в зависимостях
 ```
 
-То же самое прогоняется в CI (GitHub Actions) на каждый push и PR:
+То же самое прогоняется в CI (GitHub Actions) на каждый push и PR и раз в
+неделю по расписанию; в CI также собирается Docker-образ и проверяются
+`import app`, UID 10001 и read-only `/app/app.py`:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Конфиги — в
 [`pyproject.toml`](pyproject.toml). Тестов — 211 (5 из них — `expectedFailure`,
 документирующие известную дыру «вендор + продукт»).
+
+### Обновление зависимостей
+
+`requirements.txt` генерируется из `requirements.in` под Python 3.11 и
+редактировать его вручную нельзя. Прямые версии меняются в `requirements.in`,
+затем lock пересобирается:
+
+```bash
+pip install -r requirements-dev.txt
+python -m pip install pip-tools
+
+pip-compile --generate-hashes --output-file requirements.txt requirements.in
+pip install --require-hashes -r requirements.txt
+pip-audit -r requirements.txt
+```
+
+Dependabot обновляет pip/docker/actions раз в месяц (cooldown 7 дней);
+для Docker-образа Python major/minor обновления игнорируются, чтобы остаться
+на 3.11. Python 3.13 — отдельная задача в бэклоге, без срока.
 
 ---
 
