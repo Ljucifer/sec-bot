@@ -12,8 +12,7 @@
 ## Можно делать
 
 - **Оценка критичности нестабильна.** W3C: 5 в одном прогоне, меньше 5 в другом, а от неё зависят алерты; нужны чёткие критерии для каждого балла 1–5 в промпте. Место: `app.py` (`ANALYSIS_PROMPT`, `BATCH_ANALYSIS_PROMPT`, `extract_criticality`, `build_messages`). Статус: можно делать.
-- **P2 — Docker и CI.** Нужны `3.13-slim` + digest, `--require-hashes`, код root-owned; в CI — pip-audit, hadolint, docker build, trivy, dependabot, actions по SHA; обновить `actions/checkout` и `actions/setup-python` до версий на Node.js 24 и закрепить по SHA; детали — раздел P2 в `sec-bot-review.md`. Место: `Dockerfile`, `.github/workflows/ci.yml`, `docker-compose.yml`. Статус: можно делать; ждём `sec-bot-review.md`.
-- **P1-1 — SQLite вместо `seen_urls.json` и глобальных списков.** Переживает рестарт и убирает глобальные `_recent_titles` / `_recent_stories`; после деплоя Coinbase и Nestlé ушли повторно. Место: `app.py` (`SeenStore`, `load_seen_urls`, `save_seen_urls`, `_recent_titles`, `_recent_stories`, `dedupe_cycle`), `tests`. Статус: можно делать; ставить сразу после P2.
+- **P1-1 — SQLite вместо `seen_urls.json` и глобальных списков.** Переживает рестарт и убирает глобальные `_recent_titles` / `_recent_stories`; после деплоя Coinbase и Nestlé ушли повторно. Место: `app.py` (`SeenStore`, `load_seen_urls`, `save_seen_urls`, `_recent_titles`, `_recent_stories`, `dedupe_cycle`), `tests`. Статус: можно делать; следующее после закрытого P2.
 - **P1-3 — убрать круговой путь анализа через строку.** Сейчас `_compose_analysis` собирает строку, которую снова разбирают регулярки; нужен нормальный объект. Место: `app.py` (`_compose_analysis`, `extract_title_ru`, `extract_criticality`, `split_analysis`). Статус: можно делать.
 - **P1-4 — dataclass вместо dict/кортежей, разбиение app.py на модули и mypy --strict.** Снижает риск ошибок при ключах и распаковке, делает код проверяемым. Место: `app.py`, `tests`, `pyproject.toml`. Статус: можно делать.
 - **P1-6 — RSS_FEEDS и константы в config.yaml.** Конфигурация без правки кода; сейчас константы зашиты в `app.py`. Место: `app.py` (константы), новый `config.yaml`. Статус: можно делать.
@@ -22,7 +21,9 @@
 - **Поштучный фолбэк не прерывается при падении API.** При недоступном API он продолжает перебирать новости (до 60 с × 3 на новость); нужен ранний выход или общий бюджет. Место: `app.py` (`_analyze_single`, цикл фолбэка в `analyze_candidates`). Статус: можно делать.
 - **Plain-text фолбэк на 400 теряет ссылки.** При ошибке разбора HTML текст отправляется без ссылок, а после снятия разметки может снова превысить лимит; нужна повторная разбивка по длине. Место: `app.py` (`send_telegram_message`, 400-фолбэк). Статус: можно делать.
 - **Падение всех RSS-лент не считается неуспешным циклом.** `collect_sources` глотает ошибки лент, поэтому `CycleResult` не видит полного отказа; нужен `feeds_failed`. Место: `app.py` (`collect_sources`, `process_all_feeds`, `CycleResult`). Статус: можно делать.
+- **Python 3.13 — отдельным пунктом без срока.** Перейти на `python:3.13-slim` и обновить `target-version`/mypy/CI после проверки зависимостей. Место: `Dockerfile`, `.github/workflows/ci.yml`, `pyproject.toml`. Статус: без срока.
 
 ## Закрыто
 
 - **P1-2 — частотный порог N.** Отменён: на реальном корпусе он не отделяет дубли от пар «вендор + продукт». 5 синтетических пар остаются под expectedFailure как известное ограничение.
+- **P2 — Docker и CI.** Закрыт: digest `python:3.11-slim`, hashed `requirements.txt`, root-owned `app.py`, CI-джобы `test` и `docker`, `pip-audit` в CI и по расписанию, Dependabot. Python 3.13 вынесен отдельным пунктом.
