@@ -138,8 +138,16 @@ docker compose up -d
 | `FILTER_NON_NEWS` | нет | `0` | `1` — отсев не-новостей; `0` — log-only |
 
 Пример `.env` и значения-заглушки — в [`.env.example`](.env.example).
-Чтобы узнать `chat_id`, напишите боту сообщение (например, `/start`) и
-откройте `https://api.telegram.org/bot<TOKEN>/getUpdates`; нужен `chat.id`.
+Чтобы узнать `chat_id`, напишите боту сообщение (например, `/start`), затем:
+
+```bash
+read -rsp "Токен бота: " TOKEN; echo
+curl -s "https://api.telegram.org/bot${TOKEN}/getUpdates"; echo
+unset TOKEN
+```
+
+Токен вводится скрыто и не попадает в историю команд. В ответе найдите
+`"chat": {"id": …}` — это `TELEGRAM_CHAT_ID`.
 
 ## Источники
 
